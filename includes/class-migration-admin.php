@@ -1,0 +1,625 @@
+<?php
+/**
+ * Awesome XP Migration — Checklist-Driven WP Admin Wizard UI
+ *
+ * Renders `?page=awx-migration` with a 7-step interactive checklist,
+ * user inputs, live previews, dry-run diffs, and persisted progress.
+ *
+ * @package AwesomeXP
+ * @subpackage Migration
+ */
+
+namespace aw2\migration;
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+class Migration_Admin
+{
+    public const OPTION_KEY = 'awx_migration_state';
+
+    public static function get_steps_meta(): array
+    {
+        return [
+            1 => ['title' => 'Pre-Flight & awesome-css Check',   'desc' => 'Verify awesome-css app & load site-skin settings.json'],
+            2 => ['title' => 'Generate Core Tokens',             'desc' => 'Convert site-skin config to HSL ramps & awesome_core/tokens'],
+            3 => ['title' => 'Legacy CSS Wrapper',               'desc' => 'Generate @layer legacy wrapper for old site-skin classes'],
+            4 => ['title' => 'Map acf/ to dgb/ Blocks',          'desc' => '1-to-1 or consolidated mapping with extra parameters'],
+            5 => ['title' => 'Create New dgb/ Blocks',           'desc' => 'Scaffold & publish aw_gb_blocks SFC posts'],
+            6 => ['title' => 'Identify Pages with acf/ Blocks',  'desc' => 'Scan pages, posts, and patterns using acf/ blocks'],
+            7 => ['title' => 'Replace acf/ with dgb/ Blocks',    'desc' => 'Dry-run diff, migrate content, or rollback'],
+        ];
+    }
+
+    public static function get_state(): array
+    {
+        $defaults = [
+            'completed_steps' => [],
+            'current_step'    => 1,
+            'settings_json'   => '',
+            'tokens_sfc'      => '',
+            'legacy_css'      => '',
+            'block_mappings'  => [],
+        ];
+        $saved = get_option(self::OPTION_KEY, []);
+        return is_array($saved) ? array_merge($defaults, $saved) : $defaults;
+    }
+
+    public static function render_page(): void
+    {
+        if (!current_user_can('manage_awesome_enterprise') && !current_user_can('manage_options')) {
+            wp_die('You do not have permission to access Awesome XP Migration.');
+        }
+
+        $state = self::get_state();
+        $steps = self::get_steps_meta();
+        $css_check = Migration_Tokens::check_awesome_css_app();
+        $skin_detect = Migration_Tokens::detect_site_skin_settings();
+        $nonce = wp_create_nonce('awx_migration_nonce');
+
+        $public_pts = function_exists('get_post_types') ? array_values(get_post_types(['public' => true], 'names')) : ['page', 'post'];
+        $public_pts = array_values(array_diff($public_pts, ['attachment']));
+        if (!in_array('wp_block', $public_pts, true)) {
+            $public_pts[] = 'wp_block';
+        }
+        $default_post_types_csv = implode(',', $public_pts);
+
+        // Pre-populate settings_json from live site-skin if empty
+        $settings_json = $state['settings_json'];
+        if ($settings_json === '' && $skin_detect['found']) {
+            $settings_json = wp_json_encode($skin_detect['settings'], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        }
+
+        ?>
+        <div class="wrap awx-mig-wrap">
+            <h1>Awesome Enterprise → Awesome XP Migration</h1>
+            <p class="description">Systematic, checklist-driven migration wizard. Progress is saved automatically.</p>
+
+            <div class="awx-mig-layout">
+                <!-- Left Checklist Sidebar -->
+                <aside class="awx-mig-sidebar">
+                    <h3>Migration Checklist</h3>
+                    <ul class="awx-mig-checklist" id="awx-mig-checklist">
+                        <?php foreach ($steps as $num => $meta) :
+                            $is_done = in_array($num, $state['completed_steps'], true);
+                            $is_active = ((int) $state['current_step'] === $num);
+                            $cls = $is_active ? 'is-active' : '';
+                            if ($is_done) {
+                                $cls .= ' is-done';
+                            }
+                            ?>
+                            <li class="awx-step-item <?php echo esc_attr($cls); ?>" data-step="<?php echo (int) $num; ?>">
+                                <span class="awx-step-badge"><?php echo $is_done ? '✓' : (int) $num; ?></span>
+                                <div class="awx-step-text">
+                                    <strong><?php echo esc_html($meta['title']); ?></strong>
+                                    <small><?php echo esc_html($meta['desc']); ?></small>
+                                </div>
+                            </li>
+                        <?php endforeach; ?>
+                    </ul>
+                    <div class="awx-mig-sidebar-actions">
+                        <button type="button" class="button" id="awx-mig-reset-state">Reset Checklist</button>
+                    </div>
+                </aside>
+
+                <!-- Main Wizard Panels -->
+                <main class="awx-mig-main">
+                    <div id="awx-mig-notice" class="notice" style="display:none;"><p></p></div>
+
+                    <!-- STEP 1: Pre-Flight & awesome-css -->
+                    <section class="awx-mig-panel" data-step="1">
+                        <h2>1. Pre-Flight &amp; <code>awesome-css</code> App Check</h2>
+                        <div class="awx-card">
+                            <h3>1A. <code>awesome-css</code> App Status</h3>
+                            <?php if ($css_check['registered']) : ?>
+                                <p class="awx-status-ok">✓ <strong>awesome-css</strong> app is registered (Post #<?php echo (int) $css_check['post_id']; ?>).</p>
+                            <?php else : ?>
+                                <p class="awx-status-warn">⚠ <strong>awesome-css</strong> app is NOT registered yet.</p>
+                                <p>Please register/import the <code>awesome-css</code> app first via <a href="<?php echo esc_url(admin_url('edit.php?post_type=aw2_app')); ?>">Awesome Enterprise → Apps</a> or <a href="<?php echo esc_url(admin_url('tools.php?page=awesome-app-import-export')); ?>">Import Apps</a>, then click Re-check.</p>
+                            <?php endif; ?>
+                            <button type="button" class="button" id="awx-recheck-preflight">Re-check Environment</button>
+                        </div>
+
+                        <div class="awx-card">
+                            <h3>1B. Legacy <code>site-skin</code> Config (<code>settings.json</code>)</h3>
+                            <?php if ($skin_detect['found']) : ?>
+                                <p class="awx-status-ok">✓ Detected settings from: <code><?php echo esc_html($skin_detect['source']); ?></code></p>
+                            <?php else : ?>
+                                <p class="awx-status-info">No active <code>site-skin</code> config detected in DB. Paste your exported <code>settings.json</code> below:</p>
+                            <?php endif; ?>
+                            <textarea id="awx-settings-json" rows="8" class="large-text code" placeholder='{"brand-primary":"#8A068A", ...}'><?php echo esc_textarea($settings_json); ?></textarea>
+                            <p class="submit">
+                                <button type="button" class="button button-primary" id="awx-save-step-1">Save Settings &amp; Continue to Step 2 →</button>
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- STEP 2: Generate Tokens -->
+                    <section class="awx-mig-panel" data-step="2" style="display:none;">
+                        <h2>2. Generate Awesome Core Tokens</h2>
+                        <div class="awx-card">
+                            <p>Generates full 50–950 HSL primitive ramps, light/dark semantic roles, fluid typography, and spacing tokens from your <code>site-skin</code> settings.</p>
+                            <div class="awx-grid-3">
+                                <label>Brand A (Primary Hex)<br><input type="text" id="awx-tok-brand-a" class="regular-text" placeholder="#8A068A"></label>
+                                <label>Brand B (Secondary Hex)<br><input type="text" id="awx-tok-brand-b" class="regular-text" placeholder="#296096"></label>
+                                <label>Brand C (Accent Hex)<br><input type="text" id="awx-tok-brand-c" class="regular-text" placeholder="#3BA80D"></label>
+                            </div>
+                            <p>
+                                <button type="button" class="button" id="awx-preview-tokens">Generate / Preview Tokens</button>
+                            </p>
+                            <div id="awx-token-swatches" class="awx-swatches"></div>
+                            <label><strong>Generated <code>awesome_core/tokens</code> SFC:</strong></label>
+                            <textarea id="awx-tokens-sfc" rows="12" class="large-text code"><?php echo esc_textarea($state['tokens_sfc']); ?></textarea>
+                            <p class="submit">
+                                <button type="button" class="button button-primary" id="awx-save-tokens-core">Save to Awesome Core → <code>tokens</code> &amp; Complete Step 2</button>
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- STEP 3: Legacy CSS Wrapper -->
+                    <section class="awx-mig-panel" data-step="3" style="display:none;">
+                        <h2>3. Legacy <code>site-skin</code> CSS Wrapper</h2>
+                        <div class="awx-card">
+                            <p>Creates a <code>@layer legacy</code> compatibility stylesheet mapping old classes (<code>.brand-primary</code>, <code>.gray-darker</code>, <code>.gap-1..10</code>, <code>.pad-1..10</code>, <code>.font-size-*</code>, <code>.br-*</code>) to <code>--awx-*</code> tokens so existing blocks keep styling.</p>
+                            <p><button type="button" class="button" id="awx-generate-legacy-css">Generate Legacy CSS Wrapper</button></p>
+                            <textarea id="awx-legacy-css" rows="12" class="large-text code"><?php echo esc_textarea($state['legacy_css']); ?></textarea>
+                            <p class="submit">
+                                <button type="button" class="button button-primary" id="awx-save-legacy-css">Save &amp; Enqueue Legacy CSS Wrapper (Complete Step 3)</button>
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- STEP 4: ACF Block Inventory & Mapping -->
+                    <section class="awx-mig-panel" data-step="4" style="display:none;">
+                        <h2>4. <code>acf/</code> Block Inventory &amp; <code>dgb/</code> Mapping</h2>
+                        <div class="awx-card">
+                            <p>Scan registered <code>acf/</code> blocks and post content. Map each <code>acf/</code> block 1-to-1 to a <code>dgb/</code> block (or point multiple <code>acf/</code> blocks to the same <code>dgb/</code> slug with extra variant parameters to consolidate).</p>
+                            <p><button type="button" class="button button-secondary" id="awx-scan-acf-blocks">Scan Site for <code>acf/</code> Blocks</button></p>
+                            <div id="awx-acf-mapping-container"></div>
+                            <p class="submit">
+                                <button type="button" class="button button-primary" id="awx-save-block-mappings">Save Block Mappings &amp; Continue to Step 5 →</button>
+                            </p>
+                        </div>
+                    </section>
+
+                    <!-- STEP 5: Create New dgb/ Blocks -->
+                    <section class="awx-mig-panel" data-step="5" style="display:none;">
+                        <h2>5. Generate &amp; Publish New <code>dgb/</code> Blocks</h2>
+                        <div class="awx-card">
+                            <p>Preview and create the Single-File Component (SFC) posts in <code>aw_gb_blocks</code> based on your Step 4 mappings.</p>
+                            <p>
+                                <button type="button" class="button" id="awx-preview-dgb-sfcs">Generate SFC Previews</button>
+                                <button type="button" class="button button-primary" id="awx-create-all-dgb">Create / Update All <code>dgb/</code> Blocks</button>
+                            </p>
+                            <div id="awx-dgb-preview-list"></div>
+                        </div>
+                    </section>
+
+                    <!-- STEP 6: Identify Pages with acf/ Blocks -->
+                    <section class="awx-mig-panel" data-step="6" style="display:none;">
+                        <h2>6. Identify Pages Using <code>acf/</code> Blocks</h2>
+                        <div class="awx-card">
+                            <p>
+                                Post types to scan:
+                                <input type="text" id="awx-scan-post-types" value="<?php echo esc_attr($default_post_types_csv); ?>" class="regular-text">
+                                <button type="button" class="button button-primary" id="awx-scan-pages">Scan Pages</button>
+                            </p>
+                            <div id="awx-pages-list-container"></div>
+                            <div id="awx-step6-next-bar" style="display:none; margin-top:14px; padding-top:12px; border-top:1px solid #dcdcde; justify-content:space-between; align-items:center;">
+                                <span id="awx-step6-count" class="description"></span>
+                                <button type="button" class="button button-primary" id="awx-goto-step-7">Continue to Step 7: Replace Blocks →</button>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- STEP 7: Replace acf/ with dgb/ Blocks -->
+                    <section class="awx-mig-panel" data-step="7" style="display:none;">
+                        <h2>7. Replace <code>acf/</code> Blocks with <code>dgb/</code> Blocks</h2>
+                        <div class="awx-card">
+                            <p id="awx-step7-selection-summary" class="awx-status-info">No pages scanned yet. <a href="#" id="awx-back-to-step-6">Go to Step 6 to scan and select pages</a>.</p>
+                            <p>Run a <strong>Dry-Run Diff</strong> to verify attribute mapping, then execute migration (automatic backup saved in <code>_awx_pre_migration_content</code>).</p>
+                            <p>
+                                <button type="button" class="button" id="awx-btn-back-step-6">← Change Page Selection</button>
+                                <button type="button" class="button" id="awx-dry-run-selected">Dry-Run Selected Pages</button>
+                                <button type="button" class="button button-primary" id="awx-migrate-selected">Migrate Selected Pages</button>
+                            </p>
+                            <div id="awx-migration-results"></div>
+                        </div>
+                    </section>
+                </main>
+            </div>
+        </div>
+
+        <style>
+            .awx-mig-layout { display: grid; grid-template-columns: 280px 1fr; gap: 20px; margin-top: 16px; align-items: start; }
+            .awx-mig-sidebar { background: #fff; border: 1px solid #dcdcde; border-radius: 6px; padding: 14px; }
+            .awx-mig-checklist { list-style: none; margin: 0; padding: 0; }
+            .awx-step-item { display: flex; gap: 10px; padding: 10px; border-radius: 4px; cursor: pointer; margin-bottom: 6px; border: 1px solid transparent; }
+            .awx-step-item:hover { background: #f6f7f7; }
+            .awx-step-item.is-active { background: #f0f6fc; border-color: #2271b1; }
+            .awx-step-badge { width: 24px; height: 24px; border-radius: 50%; background: #dcdcde; color: #1d2327; display: inline-flex; align-items: center; justify-content: center; font-weight: 600; flex-shrink: 0; }
+            .awx-step-item.is-active .awx-step-badge { background: #2271b1; color: #fff; }
+            .awx-step-item.is-done .awx-step-badge { background: #00a32a; color: #fff; }
+            .awx-step-text small { display: block; color: #646970; line-height: 1.3; margin-top: 2px; }
+            .awx-card { background: #fff; border: 1px solid #dcdcde; border-radius: 6px; padding: 16px 20px; margin-bottom: 16px; }
+            .awx-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 12px 0; }
+            .awx-status-ok { color: #007017; }
+            .awx-status-warn { color: #b32d2e; }
+            .awx-swatches { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+            .awx-swatch-row { display: flex; align-items: center; gap: 4px; }
+            .awx-swatch-row strong { width: 80px; font-size: 12px; }
+            .awx-swatch { width: 32px; height: 26px; border-radius: 3px; border: 1px solid rgba(0,0,0,.1); display: inline-flex; align-items: center; justify-content: center; font-size: 9px; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.6); }
+            .awx-diff-box { background: #f6f7f7; border: 1px solid #dcdcde; padding: 10px; margin-top: 8px; max-height: 260px; overflow: auto; font-family: monospace; font-size: 12px; white-space: pre-wrap; }
+            .awx-map-table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+            .awx-map-table th, .awx-map-table td { border: 1px solid #dcdcde; padding: 8px; text-align: left; vertical-align: top; }
+            .awx-map-table th { background: #f6f7f7; }
+        </style>
+
+        <script>
+        (function($){
+            const NONCE = <?php echo wp_json_encode($nonce); ?>;
+            let state = <?php echo wp_json_encode($state); ?>;
+            let discoveredBlocks = {};
+            let scannedPages = [];
+
+            function showNotice(msg, type = 'success') {
+                const $n = $('#awx-mig-notice');
+                $n.removeClass('notice-success notice-error notice-warning').addClass('notice-' + type).show();
+                $n.find('p').text(msg);
+            }
+
+            function goToStep(step) {
+                $('.awx-mig-panel').hide();
+                $('.awx-mig-panel[data-step="' + step + '"]').show();
+                $('.awx-step-item').removeClass('is-active');
+                $('.awx-step-item[data-step="' + step + '"]').addClass('is-active');
+                state.current_step = step;
+            }
+
+            function markStepDone(step) {
+                const $item = $('.awx-step-item[data-step="' + step + '"]');
+                $item.addClass('is-done').find('.awx-step-badge').text('✓');
+            }
+
+            function ajax(action, data, cb) {
+                $.post(ajaxurl, Object.assign({ action: action, nonce: NONCE }, data), function(res){
+                    if (res && res.success) {
+                        cb(res.data);
+                    } else {
+                        showNotice((res && res.data && res.data.message) ? res.data.message : 'Request failed.', 'error');
+                    }
+                });
+            }
+
+            // Initialize active step & prefill brand colors from settings_json
+            goToStep(state.current_step || 1);
+            try {
+                const parsed = JSON.parse($('#awx-settings-json').val() || '{}');
+                if (parsed['brand-primary']) $('#awx-tok-brand-a').val(parsed['brand-primary']);
+                if (parsed['brand-secondary']) $('#awx-tok-brand-b').val(parsed['brand-secondary']);
+                if (parsed['brand-third']) $('#awx-tok-brand-c').val(parsed['brand-third']);
+            } catch(e) {}
+
+            // Sidebar navigation
+            $('#awx-mig-checklist').on('click', '.awx-step-item', function(){
+                goToStep(parseInt($(this).data('step'), 10));
+            });
+
+            // Reset
+            $('#awx-mig-reset-state').on('click', function(){
+                if (!confirm('Reset migration checklist progress?')) return;
+                ajax('awx_mig_reset', {}, function(){ location.reload(); });
+            });
+
+            // Step 1
+            $('#awx-recheck-preflight').on('click', function(){ location.reload(); });
+            $('#awx-save-step-1').on('click', function(){
+                const json = $('#awx-settings-json').val();
+                ajax('awx_mig_save_step1', { settings_json: json }, function(data){
+                    markStepDone(1);
+                    showNotice(data.message);
+                    goToStep(2);
+                });
+            });
+
+            // Step 2
+            $('#awx-preview-tokens').on('click', function(){
+                ajax('awx_mig_preview_tokens', {
+                    settings_json: $('#awx-settings-json').val(),
+                    brand_a: $('#awx-tok-brand-a').val(),
+                    brand_b: $('#awx-tok-brand-b').val(),
+                    brand_c: $('#awx-tok-brand-c').val()
+                }, function(data){
+                    $('#awx-tokens-sfc').val(data.sfc);
+                    let html = '';
+                    for (const [pal, stops] of Object.entries(data.primitives || {})) {
+                        html += '<div class="awx-swatch-row"><strong>' + pal + '</strong>';
+                        for (const [stop, hsl] of Object.entries(stops)) {
+                            html += '<span class="awx-swatch" title="' + stop + ': ' + hsl + '" style="background:hsl(' + hsl + ')">' + stop + '</span>';
+                        }
+                        html += '</div>';
+                    }
+                    $('#awx-token-swatches').html(html);
+                    showNotice('Generated token preview.');
+                });
+            });
+
+            $('#awx-save-tokens-core').on('click', function(){
+                ajax('awx_mig_save_tokens', { sfc: $('#awx-tokens-sfc').val() }, function(data){
+                    markStepDone(2);
+                    showNotice(data.message);
+                    goToStep(3);
+                });
+            });
+
+            // Step 3
+            $('#awx-generate-legacy-css').on('click', function(){
+                ajax('awx_mig_preview_legacy_css', { settings_json: $('#awx-settings-json').val() }, function(data){
+                    $('#awx-legacy-css').val(data.css);
+                    showNotice('Generated legacy site-skin CSS wrapper.');
+                });
+            });
+
+            $('#awx-save-legacy-css').on('click', function(){
+                ajax('awx_mig_save_legacy_css', { css: $('#awx-legacy-css').val() }, function(data){
+                    markStepDone(3);
+                    showNotice(data.message);
+                    goToStep(4);
+                });
+            });
+
+            // Step 4
+            $('#awx-scan-acf-blocks').on('click', function(){
+                ajax('awx_mig_scan_acf_blocks', { post_types: $('#awx-scan-post-types').val() }, function(data){
+                    discoveredBlocks = data.blocks || {};
+                    renderMappingTable();
+                    showNotice('Found ' + Object.keys(discoveredBlocks).length + ' acf/ block(s).');
+                });
+            });
+
+            function renderMappingTable() {
+                const keys = Object.keys(discoveredBlocks);
+                if (!keys.length) {
+                    $('#awx-acf-mapping-container').html('<p>No <code>acf/</code> blocks found.</p>');
+                    return;
+                }
+                let html = '<table class="awx-map-table"><thead><tr><th>ACF Block</th><th>Pages</th><th>Target <code>dgb/</code> Slug</th><th>Extra Params (JSON, optional)</th><th>Field Mapping (JSON)</th></tr></thead><tbody>';
+                for (const name of keys) {
+                    const b = discoveredBlocks[name];
+                    const saved = (state.block_mappings && state.block_mappings[name]) || {};
+                    const dgbSlug = b.dgb_slug || b.slug.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+                    const target = saved.target || ('dgb/' + dgbSlug);
+                    const fmap = Object.assign({}, b.suggested_mapping || {}, saved.field_map || {});
+                    const extra = saved.extra_attrs || {};
+                    html += '<tr data-acf="' + name + '">' +
+                        '<td><strong>' + name + '</strong><br><small>' + (b.title || '') + '</small></td>' +
+                        '<td>' + (b.post_count || 0) + '</td>' +
+                        '<td><input type="text" class="awx-map-target regular-text" value="' + target + '"></td>' +
+                        '<td><textarea class="awx-map-extra code" rows="3" placeholder=\'{"style.variant":"compact"}\'>' + JSON.stringify(extra) + '</textarea></td>' +
+                        '<td><textarea class="awx-map-fields code" rows="3">' + JSON.stringify(fmap) + '</textarea></td>' +
+                        '</tr>';
+                }
+                html += '</tbody></table>';
+                $('#awx-acf-mapping-container').html(html);
+            }
+
+            function normalizeDgbTarget(val) {
+                const clean = String(val || '').replace(/^(dgb|acf)\//i, '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+                return clean ? ('dgb/' + clean) : '';
+            }
+
+            $(document).on('blur', '.awx-map-target', function(){
+                $(this).val(normalizeDgbTarget($(this).val()));
+            });
+
+            function collectMappingsFromUI() {
+                const out = {};
+                $('#awx-acf-mapping-container tr[data-acf]').each(function(){
+                    const acf = $(this).data('acf');
+                    let fmap = {}, extra = {};
+                    try { fmap = JSON.parse($(this).find('.awx-map-fields').val() || '{}'); } catch(e) {}
+                    try { extra = JSON.parse($(this).find('.awx-map-extra').val() || '{}'); } catch(e) {}
+                    const cleanTarget = normalizeDgbTarget($(this).find('.awx-map-target').val());
+                    $(this).find('.awx-map-target').val(cleanTarget);
+                    out[acf] = {
+                        target: cleanTarget,
+                        field_map: fmap,
+                        extra_attrs: extra
+                    };
+                });
+                return out;
+            }
+
+            $('#awx-save-block-mappings').on('click', function(){
+                const mappings = collectMappingsFromUI();
+                state.block_mappings = mappings;
+                ajax('awx_mig_save_mappings', { mappings: JSON.stringify(mappings) }, function(data){
+                    markStepDone(4);
+                    showNotice(data.message);
+                    goToStep(5);
+                });
+            });
+
+            // Step 5
+            $('#awx-preview-dgb-sfcs').on('click', function(){
+                ajax('awx_mig_preview_dgb_sfcs', {}, function(data){
+                    const $list = $('#awx-dgb-preview-list').empty();
+                    const items = data.items || [];
+                    if (!items.length) {
+                        $list.html('<p>No mappings configured in Step 4 yet.</p>');
+                        return;
+                    }
+                    for (const item of items) {
+                        const $card = $('<div class="awx-card"></div>').attr('data-slug', item.slug);
+                        const $h4 = $('<h4></h4>').append($('<code></code>').text('dgb/' + item.slug)).append(' — ' + (item.title || '') + ' ').append('<span class="awx-block-create-status"></span>');
+                        // Use .val() so </textarea> or HTML tags inside item.sfc never break the DOM
+                        const $ta = $('<textarea class="awx-dgb-sfc large-text code" rows="10"></textarea>').val(item.sfc);
+                        $card.append($h4).append($ta);
+                        $list.append($card);
+                    }
+                });
+            });
+
+            $('#awx-create-all-dgb').on('click', async function(){
+                const $cards = $('#awx-dgb-preview-list .awx-card');
+                if (!$cards.length) {
+                    showNotice('Generate SFC previews first.', 'warning');
+                    return;
+                }
+                const $btn = $(this).prop('disabled', true);
+                let okCount = 0;
+                let failCount = 0;
+                const total = $cards.length;
+
+                for (let i = 0; i < total; i++) {
+                    const $card = $cards.eq(i);
+                    const slug = $card.data('slug');
+                    const sfc = $card.find('.awx-dgb-sfc').val();
+                    const $status = $card.find('.awx-block-create-status');
+                    $status.html('<em>Creating...</em>');
+
+                    try {
+                        const res = await $.post(ajaxurl, {
+                            action: 'awx_mig_create_dgb_block',
+                            nonce: NONCE,
+                            slug: slug,
+                            sfc: sfc,
+                            recompile: (i === total - 1) ? 1 : 0,
+                            mark_done: (i === total - 1) ? 1 : 0
+                        });
+                        if (res && res.success) {
+                            okCount++;
+                            $status.html('<span class="awx-status-ok">✓ ' + $('<div>').text(res.data.message).html() + '</span>');
+                        } else {
+                            failCount++;
+                            const msg = (res && res.data && res.data.message) ? res.data.message : 'Failed';
+                            $status.html('<span class="awx-status-warn">✗ ' + $('<div>').text(msg).html() + '</span>');
+                        }
+                    } catch (err) {
+                        failCount++;
+                        $status.html('<span class="awx-status-warn">✗ HTTP/Network error (' + (err.status || 'unknown') + ')</span>');
+                    }
+                }
+
+                $btn.prop('disabled', false);
+                if (failCount === 0) {
+                    markStepDone(5);
+                    showNotice('Created/updated all ' + okCount + ' dgb/ block(s) in aw_gb_blocks.');
+                } else {
+                    showNotice('Created ' + okCount + ' block(s), ' + failCount + ' failed — check red status badges below.', 'warning');
+                }
+            });
+
+            // Step 6
+            $('#awx-scan-pages').on('click', function(){
+                ajax('awx_mig_scan_pages', { post_types: $('#awx-scan-post-types').val() }, function(data){
+                    scannedPages = data.pages || [];
+                    if (!scannedPages.length) {
+                        $('#awx-pages-list-container').html('<p>No pages with <code>acf/</code> blocks found.</p>');
+                        return;
+                    }
+                    let html = '<table class="awx-map-table"><thead><tr><th><input type="checkbox" id="awx-check-all-pages" checked></th><th>ID</th><th>Title</th><th>Type</th><th>acf/ Blocks Found</th><th>Backup</th></tr></thead><tbody>';
+                    for (const p of scannedPages) {
+                        const blkList = Object.entries(p.acf_blocks).map(([k,v]) => k + ' (' + v + ')').join(', ');
+                        html += '<tr>' +
+                            '<td><input type="checkbox" class="awx-page-check" value="' + p.ID + '" checked></td>' +
+                            '<td>' + p.ID + '</td>' +
+                            '<td><a href="' + (p.edit_url || '#') + '" target="_blank">' + p.title + '</a></td>' +
+                            '<td>' + p.post_type + '</td>' +
+                            '<td><code>' + blkList + '</code></td>' +
+                            '<td>' + (p.has_backup ? '<button type="button" class="button button-small awx-rollback-btn" data-id="' + p.ID + '">Rollback</button>' : '—') + '</td>' +
+                            '</tr>';
+                    }
+                    html += '</tbody></table>';
+                    $('#awx-pages-list-container').html(html);
+                    $('#awx-step6-next-bar').css('display', 'flex');
+                    updatePageSelectionSummary();
+                    markStepDone(6);
+                    showNotice('Found ' + scannedPages.length + ' page(s) using acf/ blocks. Review selection below and click "Continue to Step 7".');
+                });
+            });
+
+            function updatePageSelectionSummary() {
+                const total = $('.awx-page-check').length;
+                const selected = $('.awx-page-check:checked').length;
+                $('#awx-step6-count').text(selected + ' of ' + total + ' page(s) selected for migration.');
+                if (total === 0) {
+                    $('#awx-step7-selection-summary').html('No pages scanned yet. <a href="#" id="awx-back-to-step-6">Go to Step 6 to scan and select pages</a>.');
+                } else if (selected === 0) {
+                    $('#awx-step7-selection-summary').html('<span class="awx-status-warn">0 of ' + total + ' page(s) selected.</span> <a href="#" id="awx-back-to-step-6">Select pages in Step 6</a>.');
+                } else {
+                    $('#awx-step7-selection-summary').html('<span class="awx-status-ok">✓ <strong>' + selected + '</strong> of ' + total + ' page(s) selected and ready to migrate.</span>');
+                }
+            }
+
+            $(document).on('change', '#awx-check-all-pages', function(){
+                $('.awx-page-check').prop('checked', $(this).is(':checked'));
+                updatePageSelectionSummary();
+            });
+
+            $(document).on('change', '.awx-page-check', function(){
+                updatePageSelectionSummary();
+            });
+
+            $('#awx-goto-step-7').on('click', function(){
+                updatePageSelectionSummary();
+                goToStep(7);
+            });
+
+            $(document).on('click', '#awx-back-to-step-6, #awx-btn-back-step-6', function(e){
+                e.preventDefault();
+                goToStep(6);
+            });
+
+            function getSelectedPageIds() {
+                const ids = [];
+                $('.awx-page-check:checked').each(function(){ ids.push(parseInt($(this).val(), 10)); });
+                return ids;
+            }
+
+            // Step 7
+            function runPageMigration(dryRun) {
+                const ids = getSelectedPageIds();
+                if (!ids.length) {
+                    showNotice('Please select at least one page in Step 6 first.', 'warning');
+                    return;
+                }
+                ajax('awx_mig_replace_pages', { post_ids: JSON.stringify(ids), dry_run: dryRun ? 1 : 0 }, function(data){
+                    let html = '';
+                    for (const r of (data.results || [])) {
+                        html += '<div class="awx-card"><strong>Post #' + r.post_id + ':</strong> ' + r.message;
+                        if (r.dry_run && r.new_content) {
+                            html += '<div class="awx-diff-box">' + $('<div>').text(r.new_content).html() + '</div>';
+                        }
+                        html += '</div>';
+                    }
+                    $('#awx-migration-results').html(html);
+                    if (!dryRun) {
+                        markStepDone(7);
+                        showNotice('Migration completed for ' + ids.length + ' page(s).');
+                    } else {
+                        showNotice('Dry-run preview generated.');
+                    }
+                });
+            }
+
+            $('#awx-dry-run-selected').on('click', function(){ runPageMigration(true); });
+            $('#awx-migrate-selected').on('click', function(){
+                if (!confirm('Replace acf/ blocks with dgb/ blocks on the selected pages? Backups will be saved.')) return;
+                runPageMigration(false);
+            });
+
+            $(document).on('click', '.awx-rollback-btn', function(){
+                const id = $(this).data('id');
+                if (!confirm('Restore Post #' + id + ' to its pre-migration content?')) return;
+                ajax('awx_mig_rollback_post', { post_id: id }, function(data){
+                    showNotice(data.message);
+                    $('#awx-scan-pages').trigger('click');
+                });
+            });
+        })(jQuery);
+        </script>
+        <?php
+    }
+}
