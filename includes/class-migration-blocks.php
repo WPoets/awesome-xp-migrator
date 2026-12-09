@@ -153,6 +153,22 @@ class Migration_Blocks
         // Enrich from ACF Pro field groups + service_handler templates and mark whether `dgb/<slug>` exists
         foreach ($inventory as $full => &$item) {
             $item['acf_fields'] = self::fetch_acf_pro_fields_for_block($full);
+
+            // Also resolve any field_<key> references observed directly in block data (handles
+            // blocks stored with raw field_xxx keys or field groups missed by block location lookup).
+            foreach (($item['_observed_field_keys'] ?? []) as $obs_name => $obs_key) {
+                if (!isset($item['acf_fields'][$obs_name])) {
+                    $resolved = self::resolve_acf_field_by_key($obs_key);
+                    if ($resolved) {
+                        $item['acf_fields'][$resolved['name']] = $resolved;
+                        if ($obs_name !== $resolved['name']) {
+                            $item['acf_fields'][$obs_name] = $resolved;
+                        }
+                    }
+                }
+            }
+            unset($item['_observed_field_keys']);
+
             foreach ($item['acf_fields'] as $f_name => $f_meta) {
                 if (($f_meta['type'] ?? '') === 'repeater' && !empty($f_meta['sub_fields'])) {
                     $sub_names = array_keys($f_meta['sub_fields']);
@@ -180,6 +196,7 @@ class Migration_Blocks
             $item['dgb_slug'] = $dgb_slug;
             $item['dgb_exists'] = (bool) $existing;
             $item['fields'] = array_values(array_unique($item['fields']));
+            $item['array_fields'] = array_values(array_unique($item['array_fields'] ?? []));
             $item['suggested_mapping'] = self::infer_dgb_attribute_mapping($item['fields'], $item['repeaters']);
         }
         unset($item);
@@ -219,6 +236,12 @@ class Migration_Blocks
                     $parsed = self::extract_clean_acf_fields($data);
                     foreach ($parsed['scalar_keys'] as $k) {
                         $inventory[$name]['fields'][] = $k;
+                        if (isset($parsed['values'][$k]) && is_array($parsed['values'][$k])) {
+                            $inventory[$name]['array_fields'][] = $k;
+                        }
+                    }
+                    foreach (($parsed['field_keys'] ?? []) as $fk_name => $fk_key) {
+                        $inventory[$name]['_observed_field_keys'][$fk_name] = $fk_key;
                     }
                     foreach ($parsed['repeaters'] as $rep_name => $subkeys) {
                         if (!isset($inventory[$name]['repeaters'][$rep_name])) {
@@ -238,9 +261,79 @@ class Migration_Blocks
     }
 
     /**
-     * Clean ACF block `data` array by removing `_field` keys and detecting repeaters.
+     * In-memory cache of resolved ACF fields keyed by `field_...` key.
      *
-     * @return array{scalar_keys:string[], repeaters:array<string, string[]>, values:array}
+     * @var array<string, ?array>
+     */
+    private static array $acf_field_cache = [];
+
+    /**
+     * Normalize an ACF Pro field array into migrator metadata.
+     */
+    private static function normalize_acf_field_meta(array $f): array
+    {
+        $ftype  = (string) ($f['type'] ?? 'text');
+        $tax_ft = (string) ($f['field_type'] ?? '');
+        $is_multi = !empty($f['multiple'])
+            || $ftype === 'relationship'
+            || $ftype === 'checkbox'
+            || ($ftype === 'taxonomy' && in_array($tax_ft, ['multi_select', 'checkbox'], true));
+
+        $entry = [
+            'key'          => (string) ($f['key'] ?? ''),
+            'name'         => (string) $f['name'],
+            'label'        => (string) ($f['label'] ?? $f['name']),
+            'type'         => $ftype,
+            'instructions' => trim((string) ($f['instructions'] ?? '')),
+            'choices'      => is_array($f['choices'] ?? null) ? $f['choices'] : [],
+            'post_type'    => (array) ($f['post_type'] ?? []),
+            'taxonomy'     => (string) ($f['taxonomy'] ?? ''),
+            'multiple'     => $is_multi,
+        ];
+
+        if (!empty($f['sub_fields']) && is_array($f['sub_fields'])) {
+            $subs = [];
+            foreach ($f['sub_fields'] as $sf) {
+                if (!empty($sf['name'])) {
+                    $subs[(string) $sf['name']] = self::normalize_acf_field_meta($sf);
+                }
+            }
+            $entry['sub_fields'] = $subs;
+        }
+
+        return $entry;
+    }
+
+    /**
+     * Resolve an ACF `field_...` key to its normalized field metadata via `acf_get_field()`.
+     */
+    public static function resolve_acf_field_by_key(string $field_key): ?array
+    {
+        if (!preg_match('/^field_[a-zA-Z0-9]+$/', $field_key)) {
+            return null;
+        }
+        if (array_key_exists($field_key, self::$acf_field_cache)) {
+            return self::$acf_field_cache[$field_key];
+        }
+        if (!function_exists('acf_get_field')) {
+            self::$acf_field_cache[$field_key] = null;
+            return null;
+        }
+        $f = acf_get_field($field_key);
+        if (!is_array($f) || empty($f['name'])) {
+            self::$acf_field_cache[$field_key] = null;
+            return null;
+        }
+        $meta = self::normalize_acf_field_meta($f);
+        self::$acf_field_cache[$field_key] = $meta;
+        return $meta;
+    }
+
+    /**
+     * Clean ACF block `data` array by removing `_field` keys, resolving raw `field_<key>` keys,
+     * and detecting repeaters.
+     *
+     * @return array{scalar_keys:string[], repeaters:array<string, string[]>, values:array, field_keys:array<string, string>, raw_aliases:array<string, string>}
      */
     public static function extract_clean_acf_fields(array $data): array
     {
@@ -248,6 +341,36 @@ class Migration_Blocks
         $repeaters = [];
         $values = [];
         $repeater_rows = [];
+        $field_keys = [];
+        $key_to_name = [];
+        $raw_aliases = [];
+
+        // First pass: extract companion `_fieldname => field_xxx` pairs
+        foreach ($data as $k => $v) {
+            if (is_string($k) && strpos($k, '_') === 0 && is_string($v) && preg_match('/^field_[a-zA-Z0-9]+$/', $v)) {
+                $clean_name = substr($k, 1);
+                if ($clean_name !== '') {
+                    $field_keys[$clean_name] = $v;
+                    $key_to_name[$v] = $clean_name;
+                }
+            }
+        }
+
+        $resolve_key = function (string $k) use ($key_to_name, &$field_keys): string {
+            if (preg_match('/^field_[a-zA-Z0-9]+$/', $k)) {
+                if (isset($key_to_name[$k])) {
+                    return $key_to_name[$k];
+                }
+                $resolved = self::resolve_acf_field_by_key($k);
+                if ($resolved && !empty($resolved['name'])) {
+                    $field_keys[$resolved['name']] = $k;
+                    return $resolved['name'];
+                }
+                // Still record raw field_... key so Step 4/5 can look up its ACF metadata if available
+                $field_keys[$k] = $k;
+            }
+            return $k;
+        };
 
         foreach ($data as $k => $v) {
             if (!is_string($k) || strpos($k, '_') === 0) {
@@ -255,9 +378,9 @@ class Migration_Blocks
             }
             // Detect ACF repeater pattern: `<prefix>_<digits>_<subkey>`
             if (preg_match('/^([a-zA-Z0-9-]+)_(\d+)_([a-zA-Z0-9_-]+)$/', $k, $m)) {
-                $rep = $m[1];
+                $rep = $resolve_key($m[1]);
                 $idx = (int) $m[2];
-                $sub = $m[3];
+                $sub = $resolve_key($m[3]);
                 if (!isset($repeaters[$rep])) {
                     $repeaters[$rep] = [];
                 }
@@ -268,8 +391,14 @@ class Migration_Blocks
                 continue;
             }
 
-            $scalar_keys[] = $k;
-            $values[$k] = $v;
+            $resolved_k = $resolve_key($k);
+            if ($resolved_k !== $k) {
+                $raw_aliases[$resolved_k] = $k;
+            }
+            $scalar_keys[] = $resolved_k;
+            if (!array_key_exists($resolved_k, $values) || ($values[$resolved_k] === '' || $values[$resolved_k] === null || $values[$resolved_k] === [])) {
+                $values[$resolved_k] = $v;
+            }
         }
 
         // Remove the repeater count scalar if we also found its rows
@@ -280,9 +409,11 @@ class Migration_Blocks
         }
 
         return [
-            'scalar_keys' => $scalar_keys,
+            'scalar_keys' => array_values(array_unique($scalar_keys)),
             'repeaters'   => $repeaters,
             'values'      => $values,
+            'field_keys'  => $field_keys,
+            'raw_aliases' => $raw_aliases,
         ];
     }
 
@@ -389,41 +520,33 @@ class Migration_Blocks
         }
 
         $fields = [];
-        foreach ($groups as $group) {
-            $raw_fields = acf_get_fields($group);
-            if (!is_array($raw_fields)) {
-                continue;
-            }
+        $collect_recursive = function (array $raw_fields) use (&$collect_recursive, &$fields): void {
             foreach ($raw_fields as $f) {
+                if (!is_array($f)) {
+                    continue;
+                }
+                $ftype = (string) ($f['type'] ?? '');
+                if (in_array($ftype, ['clone', 'group'], true) && !empty($f['sub_fields']) && is_array($f['sub_fields'])) {
+                    $collect_recursive($f['sub_fields']);
+                    if ($ftype === 'clone') {
+                        continue;
+                    }
+                }
                 if (empty($f['name'])) {
                     continue;
                 }
-                $entry = [
-                    'name'         => (string) $f['name'],
-                    'label'        => (string) ($f['label'] ?? $f['name']),
-                    'type'         => (string) ($f['type'] ?? 'text'),
-                    'instructions' => trim((string) ($f['instructions'] ?? '')),
-                    'choices'      => is_array($f['choices'] ?? null) ? $f['choices'] : [],
-                    'post_type'    => (array) ($f['post_type'] ?? []),
-                    'taxonomy'     => (string) ($f['taxonomy'] ?? ''),
-                    'multiple'     => !empty($f['multiple']) || ($f['type'] ?? '') === 'relationship',
-                ];
-                if (!empty($f['sub_fields']) && is_array($f['sub_fields'])) {
-                    $subs = [];
-                    foreach ($f['sub_fields'] as $sf) {
-                        if (!empty($sf['name'])) {
-                            $subs[(string) $sf['name']] = [
-                                'name'         => (string) $sf['name'],
-                                'label'        => (string) ($sf['label'] ?? $sf['name']),
-                                'type'         => (string) ($sf['type'] ?? 'text'),
-                                'instructions' => trim((string) ($sf['instructions'] ?? '')),
-                                'choices'      => is_array($sf['choices'] ?? null) ? $sf['choices'] : [],
-                            ];
-                        }
-                    }
-                    $entry['sub_fields'] = $subs;
+                $entry = self::normalize_acf_field_meta($f);
+                if ($entry['key'] !== '') {
+                    self::$acf_field_cache[$entry['key']] = $entry;
                 }
                 $fields[$entry['name']] = $entry;
+            }
+        };
+
+        foreach ($groups as $group) {
+            $raw_fields = acf_get_fields($group);
+            if (is_array($raw_fields)) {
+                $collect_recursive($raw_fields);
             }
         }
 
@@ -468,18 +591,37 @@ class Migration_Blocks
     }
 
     /**
-     * Rewrite a legacy `gt_block.*` template body so `[template.data.<field> /]` and
-     * `[php.get_field p1="<field>" set="<var>" /]` read from DGB's flat `[template.get content.<field> /]`.
+     * Rewrite a legacy `gt_block.*` template body for DGB:
+     * - Rewrites `[template.data.<field> /]` and `[php.get_field p1="<field>" ...]` to DGB `content.*` / `style.*`.
+     * - Rewrites remaining `template.data.<field>` and bare `template.data` references to `template.content`.
+     * - Removes unpopulated `[template.unique_class /]` and `[template.get data.section_classes /]`.
+     * - Adapts `post-select` / `WP_Post` loops (`@iter.item.ID`, `.post_title`, `.post_content`, `.meta.*`)
+     *   to DGB's `{id, title, url}` items plus `[query.get_post]` / `[query.get_post_meta]`.
      */
-    public static function rewrite_legacy_render_template(string $legacy_body, array $field_map = []): string
+    public static function rewrite_legacy_render_template(string $legacy_body, array $field_map = [], array $acf_fields = []): string
     {
         $resolve_attr = function (string $field) use ($field_map): string {
             $mapped = $field_map[$field] ?? '';
+            if (($mapped === '' || $mapped === '_skip') && preg_match('/^field_[a-zA-Z0-9]+$/', $field)) {
+                $resolved = self::resolve_acf_field_by_key($field);
+                if ($resolved && !empty($resolved['name']) && isset($field_map[$resolved['name']])) {
+                    $mapped = $field_map[$resolved['name']];
+                }
+            }
             if ($mapped === '' || $mapped === '_skip') {
                 return 'content.' . sanitize_key($field);
             }
             return $mapped;
         };
+
+        $rewritten = trim($legacy_body);
+
+        // Strip legacy wrapper tags that DGB does not populate (handled by wp.wrapper_attributes on root div)
+        $rewritten = preg_replace('/\[template\.unique_class\s*\/?\]/i', '', $rewritten);
+        if (!isset($field_map['section_classes'])) {
+            $rewritten = preg_replace('/\[template\.get\s+data\.section_classes\s*\/?\]/i', '', (string) $rewritten);
+            $rewritten = preg_replace('/\[template\.data\.section_classes\s*\/?\]/i', '', (string) $rewritten);
+        }
 
         $rewritten = preg_replace_callback(
             '/\[template\.data\.([a-zA-Z0-9_-]+)(\.[a-zA-Z0-9_-]+)?\s*(\/?)\]/',
@@ -488,7 +630,7 @@ class Migration_Blocks
                 $sub  = $m[2] ?? '';
                 return '[template.get ' . $attr . $sub . ' /]';
             },
-            trim($legacy_body)
+            (string) $rewritten
         );
 
         // Rewrite [php.get_field p1="fields" set="template.fields" /] -> [template.get content.fields o.set="template.fields" /]
@@ -504,6 +646,99 @@ class Migration_Blocks
                     return '[template.get ' . $attr . ' o.set="' . $sm[1] . '" /]';
                 }
                 return '[template.get ' . $attr . ' /]';
+            },
+            (string) $rewritten
+        );
+
+        // Rewrite remaining attribute/expression references like `template.data.select_post` -> `template.content.select_post`
+        $rewritten = preg_replace_callback(
+            '/\btemplate\.data\.([a-zA-Z0-9_-]+)/',
+            function ($m) use ($resolve_attr) {
+                return 'template.' . $resolve_attr($m[1]);
+            },
+            (string) $rewritten
+        );
+
+        // Rewrite bare `template.data` (not followed by `.`) -> `template.content` (e.g. data="{template.data}")
+        $rewritten = preg_replace('/\btemplate\.data\b(?!\.)/', 'template.content', (string) $rewritten);
+        $rewritten = preg_replace('/\[template\.get\s+data\s*\/?\]/i', '[template.get content /]', (string) $rewritten);
+
+        // Collect known post-select attribute names to identify loops over post-select items
+        $post_select_attrs = [];
+        foreach ($acf_fields as $fname => $fmeta) {
+            if (in_array($fmeta['type'] ?? '', ['post_object', 'relationship'], true)) {
+                $post_select_attrs[] = $resolve_attr((string) $fname);
+            }
+        }
+
+        // Rewrite post-select / WP_Post loops to use DGB's {id, title, url} + query.get_post / query.get_post_meta
+        $rewritten = preg_replace_callback(
+            '/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is',
+            function ($m) use ($post_select_attrs) {
+                $iter   = $m[1];
+                $source = $m[2];
+                $body   = $m[3];
+                $iq     = preg_quote($iter, '/');
+
+                $is_ps_loop = false;
+                foreach ($post_select_attrs as $ps_attr) {
+                    if (strpos($source, $ps_attr) !== false) {
+                        $is_ps_loop = true;
+                        break;
+                    }
+                }
+                if (!$is_ps_loop && preg_match('/@' . $iq . '\.item\.(post_title|post_content|post_excerpt|post_name|post_date|meta\.)|\bphp\.get_post_thumbnail_id\b|\bphp\.get_permalink\b/i', $body)) {
+                    $is_ps_loop = true;
+                }
+
+                if (!$is_ps_loop) {
+                    return $m[0];
+                }
+
+                // Detect indent inside loop body
+                $indent = '  ';
+                if (preg_match('/\n([ \t]+)\S/', $body, $im)) {
+                    $indent = $im[1];
+                }
+
+                $body = str_replace("@{$iter}.item.ID", "@{$iter}.item.id", $body);
+                $body = str_replace("@{$iter}.item.post_title", "@{$iter}.item.title", $body);
+                $body = preg_replace(
+                    '/\[php\.get_permalink\s+p1=[\'"]\{@' . $iq . '\.item\.id\}[\'"]\s*\/?\]/i',
+                    "[aw2.get @{$iter}.item.url /]",
+                    $body
+                );
+
+                $prepends = [];
+                if (preg_match('/@' . $iq . '\.item\.(post_content|post_excerpt|post_name|post_date|post_status|post_type|post_author)\b/', $body)) {
+                    if (strpos($body, '[query.get_post ') === false) {
+                        $prepends[] = "{$indent}[query.get_post post_id=\"{@{$iter}.item.id}\" o.set=\"do.@post\" /]";
+                    }
+                    $body = preg_replace(
+                        '/@' . $iq . '\.item\.(post_content|post_excerpt|post_name|post_date|post_status|post_type|post_author)\b/',
+                        'do.@post.$1',
+                        (string) $body
+                    );
+                }
+
+                if (preg_match_all('/@' . $iq . '\.item\.meta\.([a-zA-Z0-9_-]+)/', (string) $body, $mm)) {
+                    $meta_keys = array_values(array_unique($mm[1]));
+                    foreach ($meta_keys as $mk) {
+                        if (strpos((string) $body, "o.set=\"do.@{$mk}\"") === false) {
+                            $prepends[] = "{$indent}[query.get_post_meta post_id=\"{@{$iter}.item.id}\" key=\"{$mk}\" o.set=\"do.@{$mk}\" /]";
+                        }
+                        $body = str_replace("@{$iter}.item.meta.{$mk}", "do.@{$mk}", (string) $body);
+                    }
+                }
+
+                if (!empty($prepends)) {
+                    $body = "\n" . implode("\n", $prepends) . ltrim((string) $body, "\r");
+                    if (strpos($body, "\n\n") === 0) {
+                        $body = "\n" . ltrim($body, "\n");
+                    }
+                }
+
+                return "[loop.@{$iter} {$source}]{$body}[/loop.@{$iter}]";
             },
             (string) $rewritten
         );
@@ -568,6 +803,9 @@ class Migration_Blocks
                 return 'text';
         }
 
+        if (preg_match('/(select_?post|post_?select|related_?posts?)/i', $field_name)) {
+            return 'post-select';
+        }
         if (preg_match('/(desc|description|text|body|content|html)/i', $field_name)) {
             return 'textarea';
         }
@@ -575,6 +813,72 @@ class Migration_Blocks
             return 'image';
         }
         return 'text';
+    }
+
+    /**
+     * Build a single DGB control definition array with proper array/boolean/string defaults
+     * and type-specific properties (`post-select`, `taxonomy-select`, `select`, etc.).
+     */
+    private static function build_dgb_control_def(
+        string $name,
+        string $label,
+        string $type,
+        array $acf_meta = [],
+        bool $is_observed_array = false,
+        string $attr_name = ''
+    ): array {
+        $is_multi = ($type === 'checkbox')
+            || (in_array($type, ['post-select', 'taxonomy-select', 'select'], true)
+                && (!empty($acf_meta['multiple']) || $is_observed_array));
+
+        $default = '';
+        if ($type === 'toggle') {
+            $default = false;
+        } elseif ($is_multi || $type === 'taxonomy-select') {
+            $default = [];
+        }
+
+        $def = [
+            'type'    => $type,
+            'name'    => $name,
+            'label'   => $label,
+            'default' => $default,
+        ];
+        if ($attr_name !== '') {
+            $def['attr_name'] = $attr_name;
+        }
+        if (!empty($acf_meta['instructions'])) {
+            $def['help'] = (string) $acf_meta['instructions'];
+        }
+
+        if ($type === 'post-select') {
+            $pts = array_values(array_filter((array) ($acf_meta['post_type'] ?? [])));
+            $pt  = $pts[0] ?? 'post';
+            $def['post_type'] = $pt;
+            $def['multiple']  = $is_multi;
+            if (function_exists('get_post_type_object')) {
+                $pto = get_post_type_object($pt);
+                if ($pto && !empty($pto->show_in_rest)) {
+                    $def['rest_base'] = !empty($pto->rest_base) ? (string) $pto->rest_base : $pt;
+                }
+            }
+        } elseif ($type === 'taxonomy-select') {
+            $def['taxonomy'] = !empty($acf_meta['taxonomy']) ? (string) $acf_meta['taxonomy'] : 'category';
+            $def['multiple'] = $is_multi;
+        } elseif (in_array($type, ['select', 'radio', 'checkbox'], true)) {
+            if ($type === 'select' && $is_multi) {
+                $def['multiple'] = true;
+            }
+            if (!empty($acf_meta['choices'])) {
+                $opts = [];
+                foreach ($acf_meta['choices'] as $val => $lbl) {
+                    $opts[] = ['label' => (string) $lbl, 'value' => (string) $val];
+                }
+                $def['options'] = $opts;
+            }
+        }
+
+        return $def;
     }
 
     /**
@@ -602,13 +906,26 @@ class Migration_Blocks
 
         $content_fields = [];
         $style_fields = [];
+        $array_fields = array_flip((array) ($meta['array_fields'] ?? []));
+
+        // Index known acf_fields by raw `field_...` key as well so raw keys find their metadata
+        $acf_by_key = [];
+        foreach ($acf_fields as $af) {
+            if (!empty($af['key'])) {
+                $acf_by_key[$af['key']] = $af;
+            }
+        }
 
         foreach ($field_map as $old_key => $target_attr) {
             $target_attr = trim((string) $target_attr);
             if ($target_attr === '' || $target_attr === '_skip') {
                 continue;
             }
-            $acf_meta = $acf_fields[$old_key] ?? [];
+            $acf_meta = $acf_fields[$old_key] ?? ($acf_by_key[$old_key] ?? null);
+            if ($acf_meta === null && preg_match('/^field_[a-zA-Z0-9]+$/', (string) $old_key)) {
+                $acf_meta = self::resolve_acf_field_by_key((string) $old_key);
+            }
+            $acf_meta = is_array($acf_meta) ? $acf_meta : [];
             $label = !empty($acf_meta['label']) ? (string) $acf_meta['label'] : ucwords(str_replace(['_', '-'], ' ', $old_key));
             $parts = explode('.', $target_attr, 2);
             $ns = $parts[0] ?? 'content';
@@ -621,16 +938,8 @@ class Migration_Blocks
                 foreach ($sub_keys as $sub) {
                     $sf_meta = $sub_meta_map[$sub] ?? [];
                     $sf_type = self::map_acf_type_to_dgb((string) ($sf_meta['type'] ?? 'text'), (string) $sub);
-                    $sub_def = [
-                        'type'    => $sf_type,
-                        'name'    => sanitize_key($sub),
-                        'label'   => !empty($sf_meta['label']) ? (string) $sf_meta['label'] : ucwords(str_replace(['_', '-'], ' ', $sub)),
-                        'default' => '',
-                    ];
-                    if (!empty($sf_meta['instructions'])) {
-                        $sub_def['help'] = (string) $sf_meta['instructions'];
-                    }
-                    $sub_fields[] = $sub_def;
+                    $sf_label = !empty($sf_meta['label']) ? (string) $sf_meta['label'] : ucwords(str_replace(['_', '-'], ' ', $sub));
+                    $sub_fields[] = self::build_dgb_control_def(sanitize_key($sub), $sf_label, $sf_type, $sf_meta);
                 }
                 $def = [
                     'type'            => 'row_repeater',
@@ -644,38 +953,18 @@ class Migration_Blocks
                 }
             } else {
                 $acf_type = (string) ($acf_meta['type'] ?? '');
+                $is_obs_array = isset($array_fields[$old_key]) || (!empty($acf_meta['name']) && isset($array_fields[$acf_meta['name']]));
                 $type = self::map_acf_type_to_dgb($acf_type, $old_key);
-                $def = [
-                    'type'      => $type,
-                    'name'      => $name,
-                    'label'     => $label,
-                    'attr_name' => $target_attr,
-                    'default'   => ($type === 'toggle') ? false : '',
-                ];
-                if (!empty($acf_meta['instructions'])) {
-                    $def['help'] = (string) $acf_meta['instructions'];
-                }
-                if ($type === 'post-select') {
-                    $pts = array_values(array_filter((array) ($acf_meta['post_type'] ?? [])));
-                    $pt  = $pts[0] ?? 'post';
-                    $def['post_type'] = $pt;
-                    $def['multiple']  = !empty($acf_meta['multiple']);
-                    if (function_exists('get_post_type_object')) {
-                        $pto = get_post_type_object($pt);
-                        if ($pto && !empty($pto->show_in_rest)) {
-                            $def['rest_base'] = !empty($pto->rest_base) ? (string) $pto->rest_base : $pt;
-                        }
+                if ($acf_type === '' && $is_obs_array) {
+                    if (preg_match('/(post|posts|casestudy|faq|related)/i', (string) $old_key)) {
+                        $type = 'post-select';
+                    } elseif (preg_match('/(tax|term|cat|category|tag)/i', (string) $old_key)) {
+                        $type = 'taxonomy-select';
+                    } else {
+                        $type = 'select';
                     }
-                } elseif ($type === 'taxonomy-select') {
-                    $def['taxonomy'] = !empty($acf_meta['taxonomy']) ? (string) $acf_meta['taxonomy'] : 'category';
-                    $def['multiple'] = !empty($acf_meta['multiple']);
-                } elseif (in_array($type, ['select', 'radio', 'checkbox'], true) && !empty($acf_meta['choices'])) {
-                    $opts = [];
-                    foreach ($acf_meta['choices'] as $val => $lbl) {
-                        $opts[] = ['label' => (string) $lbl, 'value' => (string) $val];
-                    }
-                    $def['options'] = $opts;
                 }
+                $def = self::build_dgb_control_def($name, $label, $type, $acf_meta, $is_obs_array, $target_attr);
             }
 
             if ($ns === 'style') {
@@ -741,7 +1030,7 @@ class Migration_Blocks
 
         // Build render template: preserve legacy service_handler template if available
         if (trim($legacy_template) !== '') {
-            $render_str = self::rewrite_legacy_render_template($legacy_template, $field_map);
+            $render_str = self::rewrite_legacy_render_template($legacy_template, $field_map, $acf_fields);
         } else {
             $render_lines = [];
             $render_lines[] = '<div [template.get wp.wrapper_attributes /]>';
@@ -759,6 +1048,10 @@ class Migration_Blocks
                     $render_lines[] = "  [c.not_empty template.{$attr}.url]";
                     $render_lines[] = "    <img src=\"[template.get {$attr}.url /]\" alt=\"[template.get {$attr}.alt /]\" loading=\"lazy\" />";
                     $render_lines[] = "  [/c.not_empty]";
+                } elseif ($f['type'] === 'post-select' && !empty($f['multiple'])) {
+                    $render_lines[] = "  [loop.@item template.{$attr}]";
+                    $render_lines[] = "    <a class=\"awx-post-item\" href=\"[env.@item.item.url /]\">[env.@item.item.title /]</a>";
+                    $render_lines[] = "  [/loop.@item]";
                 } else {
                     $render_lines[] = "  <div class=\"awx-field-{$f['name']}\">[template.get {$attr} /]</div>";
                 }
@@ -928,26 +1221,200 @@ SFC;
     }
 
     /**
-     * Convert ACF block `data` array into flat DGB attributes using field_map and extra_params.
+     * In-memory cache of parsed `aw_gb_blocks` control definitions keyed by DGB slug.
+     *
+     * @var array<string, array<string, array>>
      */
-    public static function convert_acf_attrs_to_dgb(array $acf_data, array $field_map, array $extra_params = []): array
+    private static array $dgb_controls_cache = [];
+
+    /**
+     * In-memory cache of ACF fields keyed by `acf/<slug>` block name.
+     *
+     * @var array<string, array<string, array>>
+     */
+    private static array $block_acf_fields_cache = [];
+
+    /**
+     * Parse control field definitions from an existing `aw_gb_blocks` SFC post,
+     * indexed by both `attr_name` (e.g. `content.select_post`) and `name` (`select_post`).
+     *
+     * @return array<string, array>
+     */
+    public static function get_dgb_block_controls(string $slug): array
+    {
+        $slug = self::sanitize_block_slug($slug);
+        if ($slug === '') {
+            return [];
+        }
+        if (isset(self::$dgb_controls_cache[$slug])) {
+            return self::$dgb_controls_cache[$slug];
+        }
+
+        $controls = [];
+        $post = self::find_post_by_slug_and_type($slug, 'aw_gb_blocks');
+        if ($post && !empty($post->post_content)) {
+            if (preg_match_all('/\[fields\s+new\](.*?)\[\/fields\]/is', (string) $post->post_content, $matches)) {
+                foreach ($matches[1] as $raw_json) {
+                    $def = json_decode(trim($raw_json), true);
+                    if (!is_array($def)) {
+                        continue;
+                    }
+                    if (!empty($def['attr_name'])) {
+                        $controls[(string) $def['attr_name']] = $def;
+                    }
+                    if (!empty($def['name'])) {
+                        $controls[(string) $def['name']] = $def;
+                    }
+                }
+            }
+        }
+
+        self::$dgb_controls_cache[$slug] = $controls;
+        return $controls;
+    }
+
+    /**
+     * Hydrate a post ID (or partial object) into DGB's `{id, title, url}` post-select shape.
+     *
+     * @param mixed $raw
+     * @return array{id:int, title:string, url:string}|null
+     */
+    private static function hydrate_dgb_post_item($raw): ?array
+    {
+        if (is_array($raw) && isset($raw['id'])) {
+            $id = (int) $raw['id'];
+        } elseif (is_numeric($raw)) {
+            $id = (int) $raw;
+        } else {
+            return null;
+        }
+
+        if ($id <= 0) {
+            return null;
+        }
+
+        $post = function_exists('get_post') ? get_post($id) : null;
+        if ($post) {
+            $title = function_exists('get_the_title')
+                ? html_entity_decode((string) get_the_title($post), ENT_QUOTES, 'UTF-8')
+                : (string) ($post->post_title ?? '');
+            $url = function_exists('get_permalink') ? (string) get_permalink($post) : '';
+            return [
+                'id'    => $id,
+                'title' => $title,
+                'url'   => $url,
+            ];
+        }
+
+        return [
+            'id'    => $id,
+            'title' => (is_array($raw) && isset($raw['title'])) ? (string) $raw['title'] : "Post #{$id}",
+            'url'   => (is_array($raw) && isset($raw['url'])) ? (string) $raw['url'] : '',
+        ];
+    }
+
+    /**
+     * Hydrate an ACF post-select/relationship value (single ID or array of IDs)
+     * into DGB's `{id, title, url}` object(s).
+     *
+     * @param mixed $val
+     * @return mixed
+     */
+    private static function hydrate_post_select_value($val, bool $is_multi)
+    {
+        if ($is_multi) {
+            if (!is_array($val)) {
+                $val = ($val === '' || $val === null) ? [] : [$val];
+            }
+            $items = [];
+            foreach ($val as $entry) {
+                $hydrated = self::hydrate_dgb_post_item($entry);
+                if ($hydrated !== null) {
+                    $items[] = $hydrated;
+                }
+            }
+            return $items;
+        }
+
+        if (is_array($val)) {
+            $val = $val[0] ?? '';
+        }
+        if ($val === '' || $val === null) {
+            return '';
+        }
+        $hydrated = self::hydrate_dgb_post_item($val);
+        return $hydrated ?? '';
+    }
+
+    /**
+     * Convert ACF block `data` array into flat DGB attributes using field_map and extra_params.
+     *
+     * @param array $context Optional context (`acf_block`, `target_slug`, `acf_fields`, `dgb_controls`)
+     *                       used to hydrate `post-select` fields into `{id, title, url}` + `_data`.
+     */
+    public static function convert_acf_attrs_to_dgb(array $acf_data, array $field_map, array $extra_params = [], array $context = []): array
     {
         $parsed = self::extract_clean_acf_fields($acf_data);
         $values = $parsed['values'];
+        $field_keys = $parsed['field_keys'] ?? [];
+        $raw_aliases = $parsed['raw_aliases'] ?? [];
         $attrs = [];
 
+        $block_acf_fields = is_array($context['acf_fields'] ?? null) ? $context['acf_fields'] : [];
+        if (empty($block_acf_fields) && !empty($context['acf_block'])) {
+            $blk_name = (string) $context['acf_block'];
+            if (!isset(self::$block_acf_fields_cache[$blk_name])) {
+                self::$block_acf_fields_cache[$blk_name] = self::fetch_acf_pro_fields_for_block($blk_name);
+            }
+            $block_acf_fields = self::$block_acf_fields_cache[$blk_name];
+        }
+
+        $dgb_controls = is_array($context['dgb_controls'] ?? null) ? $context['dgb_controls'] : [];
+        if (empty($dgb_controls) && !empty($context['target_slug'])) {
+            $dgb_controls = self::get_dgb_block_controls((string) $context['target_slug']);
+        }
+
         foreach ($values as $old_key => $val) {
+            $raw_key = $raw_aliases[$old_key] ?? null;
             if (isset($field_map[$old_key])) {
                 $target = trim((string) $field_map[$old_key]);
-                if ($target === '' || $target === '_skip') {
-                    continue;
-                }
+            } elseif ($raw_key !== null && isset($field_map[$raw_key])) {
+                $target = trim((string) $field_map[$raw_key]);
             } else {
                 $clean = sanitize_key($old_key);
                 $ns = in_array(strtolower($clean), self::STYLE_KEYS, true) ? 'style' : 'content';
                 $target = "{$ns}.{$clean}";
             }
-            $attrs[$target] = $val;
+            if ($target === '' || $target === '_skip') {
+                continue;
+            }
+
+            $bare_name = (strpos($target, '.') !== false) ? explode('.', $target, 2)[1] : $target;
+            $dgb_ctrl = $dgb_controls[$target] ?? ($dgb_controls[$bare_name] ?? null);
+
+            $acf_meta = $block_acf_fields[$old_key] ?? null;
+            if ($acf_meta === null && !empty($field_keys[$old_key])) {
+                $acf_meta = self::resolve_acf_field_by_key((string) $field_keys[$old_key]);
+            }
+
+            $is_post_select = ($dgb_ctrl && ($dgb_ctrl['type'] ?? '') === 'post-select')
+                || ($acf_meta && in_array($acf_meta['type'] ?? '', ['post_object', 'relationship'], true))
+                || (!$dgb_ctrl && !$acf_meta && self::map_acf_type_to_dgb('', (string) $old_key) === 'post-select');
+
+            if ($is_post_select) {
+                $is_multi = is_array($val)
+                    || ($dgb_ctrl && !empty($dgb_ctrl['multiple']))
+                    || ($acf_meta && !empty($acf_meta['multiple']));
+                $hydrated = self::hydrate_post_select_value($val, $is_multi);
+                $attrs[$target] = $hydrated;
+                if (!isset($attrs['_data']) || !is_array($attrs['_data'])) {
+                    $attrs['_data'] = [];
+                }
+                $attrs['_data'][$target] = $hydrated;
+                $attrs['_data'][$bare_name] = $hydrated;
+            } else {
+                $attrs[$target] = $val;
+            }
         }
 
         foreach ($extra_params as $attr => $val) {
@@ -960,31 +1427,101 @@ SFC;
     }
 
     /**
+     * List all non-trashed posts that currently have a `_awx_pre_migration_content` ACF backup.
+     *
+     * @return array<int, array>
+     */
+    public static function scan_migrated_backups(): array
+    {
+        global $wpdb;
+        if (!isset($wpdb)) {
+            return [];
+        }
+
+        $sql = $wpdb->prepare(
+            "SELECT p.ID, p.post_title, p.post_type, p.post_status, p.post_content, pm.meta_value AS backup_content
+             FROM {$wpdb->posts} p
+             INNER JOIN {$wpdb->postmeta} pm ON p.ID = pm.post_id
+             WHERE pm.meta_key = %s
+             AND pm.meta_value != ''
+             AND p.post_status != 'trash'
+             ORDER BY p.post_type ASC, p.ID ASC",
+            '_awx_pre_migration_content'
+        );
+
+        $rows = $wpdb->get_results($sql);
+        if (!is_array($rows)) {
+            return [];
+        }
+
+        $pages = [];
+        foreach ($rows as $row) {
+            $backup_blocks = parse_blocks((string) $row->backup_content);
+            $acf_found = [];
+            self::collect_block_names($backup_blocks, $acf_found);
+
+            $has_acf = strpos((string) $row->post_content, '<!-- wp:acf/') !== false;
+            $has_dgb = strpos((string) $row->post_content, '<!-- wp:dgb/') !== false;
+            if ($has_dgb && !$has_acf) {
+                $status_label = 'Migrated (dgb/)';
+            } elseif ($has_acf && !$has_dgb) {
+                $status_label = 'Contains acf/';
+            } elseif ($has_acf && $has_dgb) {
+                $status_label = 'Mixed (acf/ + dgb/)';
+            } else {
+                $status_label = 'Updated';
+            }
+
+            $pages[] = [
+                'ID'            => (int) $row->ID,
+                'title'         => $row->post_title ?: "(Untitled #{$row->ID})",
+                'post_type'     => (string) $row->post_type,
+                'post_status'   => (string) $row->post_status,
+                'edit_url'      => function_exists('get_edit_post_link') ? get_edit_post_link((int) $row->ID, 'raw') : '',
+                'acf_blocks'    => array_count_values($acf_found),
+                'current_state' => $status_label,
+            ];
+        }
+
+        return $pages;
+    }
+
+    /**
      * Migrate (or dry-run preview) all `acf/` blocks on a given post to `dgb/` blocks.
      *
      * @param array<string, array> $block_mappings Keyed by `acf/<slug>` => ['target' => 'dgb/<slug>', 'field_map' => [...], 'extra_attrs' => [...]]
      */
-    public static function migrate_post_blocks(int $post_id, array $block_mappings, bool $dry_run = true): array
+    public static function migrate_post_blocks(int $post_id, array $block_mappings, bool $dry_run = true, bool $from_backup = false): array
     {
         $post = get_post($post_id);
         if (!$post) {
             return ['ok' => false, 'changed' => 0, 'message' => "Post #{$post_id} not found."];
         }
 
-        $blocks = parse_blocks($post->post_content);
+        $source_content = (string) $post->post_content;
+        if ($from_backup) {
+            $backup = get_post_meta($post_id, '_awx_pre_migration_content', true);
+            if ($backup === '') {
+                return ['ok' => false, 'changed' => 0, 'message' => "No pre-migration ACF backup found for Post #{$post_id}."];
+            }
+            $source_content = (string) $backup;
+        }
+
+        $blocks = parse_blocks($source_content);
         $changed = 0;
         $migrated_tree = self::walk_and_replace_blocks($blocks, $block_mappings, $changed);
         $new_content = serialize_blocks($migrated_tree);
 
         if ($dry_run) {
+            $prefix = $from_backup ? 'Dry-run (from ACF backup)' : 'Dry-run';
             return [
                 'ok'          => true,
                 'dry_run'     => true,
                 'post_id'     => $post_id,
                 'changed'     => $changed,
-                'old_content' => $post->post_content,
+                'old_content' => $source_content,
                 'new_content' => $new_content,
-                'message'     => "Dry-run: {$changed} block(s) would be replaced in Post #{$post_id}.",
+                'message'     => "{$prefix}: {$changed} block(s) would be replaced in Post #{$post_id}.",
             ];
         }
 
@@ -1017,7 +1554,9 @@ SFC;
             'dry_run' => false,
             'post_id' => $post_id,
             'changed' => $changed,
-            'message' => "Replaced {$changed} block(s) in Post #{$post_id} (backup saved).",
+            'message' => $from_backup
+                ? "Re-migrated {$changed} block(s) from ACF backup in Post #{$post_id}."
+                : "Replaced {$changed} block(s) in Post #{$post_id} (backup saved).",
         ];
     }
 
@@ -1051,7 +1590,11 @@ SFC;
                     $new_attrs = self::convert_acf_attrs_to_dgb(
                         is_array($acf_data) ? $acf_data : [],
                         $map['field_map'] ?? [],
-                        $map['extra_attrs'] ?? []
+                        $map['extra_attrs'] ?? [],
+                        [
+                            'acf_block'   => $name,
+                            'target_slug' => $target_slug,
+                        ]
                     );
                     // Preserve standard Gutenberg wrapper attributes if present
                     foreach (['align', 'className', 'anchor'] as $wp_attr) {

@@ -56,6 +56,92 @@ function update_state(array $patch, ?int $completed_step = null, ?int $next_step
     return $state;
 }
 
+/**
+ * Purge Awesome XP block cache (DGB registry + block assets) and Awesome/WP global caches.
+ *
+ * @return array{ok:bool, purged:string[], message:string}
+ */
+function purge_caches(bool $recompile_blocks = true): array
+{
+    $purged = [];
+
+    // 1. Block cache (Dynamic Gutenberg Blocks registry & compiled assets)
+    if (function_exists('\DynamicGutenbergBlocks\dgb')) {
+        $dgb = \DynamicGutenbergBlocks\dgb();
+        if (is_object($dgb)) {
+            if (method_exists($dgb, 'invalidate_registry')) {
+                $dgb->invalidate_registry();
+                $purged[] = 'DGB registry';
+            }
+            if (method_exists($dgb, 'flush_cache')) {
+                $dgb->flush_cache();
+                $purged[] = 'DGB block cache';
+            }
+            if ($recompile_blocks) {
+                if (method_exists($dgb, 'recompile_all_block_assets')) {
+                    $dgb->recompile_all_block_assets();
+                    $purged[] = 'DGB block assets';
+                } elseif (method_exists($dgb, 'recompile_single_block_assets') && function_exists('get_posts')) {
+                    $block_posts = get_posts([
+                        'post_type'      => 'aw_gb_blocks',
+                        'post_status'    => 'publish',
+                        'posts_per_page' => -1,
+                        'no_found_rows'  => true,
+                    ]);
+                    if (is_array($block_posts)) {
+                        foreach ($block_posts as $bp) {
+                            if (!empty($bp->post_name)) {
+                                $dgb->recompile_single_block_assets((string) $bp->post_name);
+                            }
+                        }
+                        if (!empty($block_posts)) {
+                            $purged[] = 'DGB block assets (' . count($block_posts) . ')';
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Awesome Enterprise Global Cache
+    if (class_exists('\aw2_library')) {
+        if (method_exists('\aw2_library', 'clear_cache')) {
+            \aw2_library::clear_cache();
+            $purged[] = 'aw2_library cache';
+        }
+        if (method_exists('\aw2_library', 'parse_shortcode')) {
+            ob_start();
+            try {
+                \aw2_library::parse_shortcode('[global_cache.flush /]');
+                $purged[] = 'Awesome global cache';
+            } catch (\Throwable $e) {
+                // Ignore if global_cache service is unavailable in this environment
+            }
+            ob_end_clean();
+        }
+    }
+
+    // 3. WordPress object cache
+    if (function_exists('wp_cache_flush')) {
+        wp_cache_flush();
+        $purged[] = 'WP object cache';
+    }
+
+    $purged = array_values(array_unique($purged));
+    return [
+        'ok'      => true,
+        'purged'  => $purged,
+        'message' => !empty($purged)
+            ? 'Purged caches: ' . implode(', ', $purged) . '.'
+            : 'Cache purge completed (no active cache handlers detected).',
+    ];
+}
+
+add_action('wp_ajax_awx_mig_purge_caches', function () {
+    verify_ajax();
+    wp_send_json_success(purge_caches(true));
+});
+
 add_action('wp_ajax_awx_mig_reset', function () {
     verify_ajax();
     delete_option(Migration_Admin::OPTION_KEY);
@@ -110,6 +196,7 @@ add_action('wp_ajax_awx_mig_save_tokens', function () {
     if (!$res['ok']) {
         wp_send_json_error(['message' => $res['message']]);
     }
+    purge_caches(true);
     update_state(['tokens_sfc' => $sfc], 2, 3);
     wp_send_json_success($res);
 });
@@ -130,6 +217,7 @@ add_action('wp_ajax_awx_mig_save_legacy_css', function () {
         wp_send_json_error(['message' => 'Legacy CSS cannot be empty.']);
     }
     $res = Migration_Tokens::save_legacy_css($css);
+    purge_caches(false);
     update_state(['legacy_css' => $css], 3, 4);
     wp_send_json_success($res);
 });
@@ -137,7 +225,10 @@ add_action('wp_ajax_awx_mig_save_legacy_css', function () {
 add_action('wp_ajax_awx_mig_scan_acf_blocks', function () {
     verify_ajax();
     $pt_raw = sanitize_text_field(wp_unslash($_POST['post_types'] ?? 'page,post,wp_block'));
-    $post_types = array_filter(array_map('trim', explode(',', $pt_raw)));
+    $post_types = array_values(array_filter(array_map('trim', explode(',', $pt_raw))));
+    if (!empty($post_types)) {
+        update_state(['scan_post_types' => $post_types]);
+    }
     $blocks = Migration_Blocks::discover_acf_blocks($post_types);
     wp_send_json_success(['blocks' => $blocks]);
 });
@@ -164,7 +255,10 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
     verify_ajax();
     $state = Migration_Admin::get_state();
     $mappings = $state['block_mappings'] ?? [];
-    $discovered = Migration_Blocks::discover_acf_blocks();
+    $scan_pts = !empty($state['scan_post_types']) && is_array($state['scan_post_types'])
+        ? $state['scan_post_types']
+        : ['page', 'post', 'wp_block'];
+    $discovered = Migration_Blocks::discover_acf_blocks($scan_pts);
 
     $by_target = [];
     foreach ($mappings as $acf_name => $cfg) {
@@ -182,6 +276,7 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
                 'field_map'       => [],
                 'repeaters'       => [],
                 'acf_fields'      => [],
+                'array_fields'    => [],
                 'extra_params'    => [],
             ];
         } elseif ($by_target[$slug]['legacy_template'] === '' && !empty($discovered[$acf_name]['legacy_template'])) {
@@ -194,6 +289,10 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
         );
         $by_target[$slug]['repeaters'] = array_merge($by_target[$slug]['repeaters'], $discovered[$acf_name]['repeaters'] ?? []);
         $by_target[$slug]['acf_fields'] = array_merge($by_target[$slug]['acf_fields'], $discovered[$acf_name]['acf_fields'] ?? []);
+        $by_target[$slug]['array_fields'] = array_values(array_unique(array_merge(
+            $by_target[$slug]['array_fields'],
+            $discovered[$acf_name]['array_fields'] ?? []
+        )));
         foreach (($cfg['extra_attrs'] ?? []) as $attr => $val) {
             if (!isset($by_target[$slug]['extra_params'][$attr])) {
                 $by_target[$slug]['extra_params'][$attr] = ['default' => $val, 'options' => [$val]];
@@ -215,7 +314,10 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
                 $spec['repeaters'],
                 $spec['extra_params'],
                 $spec['legacy_template'],
-                ['description' => $spec['description']],
+                [
+                    'description'  => $spec['description'],
+                    'array_fields' => $spec['array_fields'],
+                ],
                 $spec['acf_fields']
             ),
         ];
@@ -235,6 +337,9 @@ add_action('wp_ajax_awx_mig_create_dgb_block', function () {
     $res = Migration_Blocks::create_dgb_block_post($slug, $title, $sfc, '', !empty($_POST['recompile']));
     if (!$res['ok']) {
         wp_send_json_error(['message' => $res['message']]);
+    }
+    if (!empty($_POST['recompile'])) {
+        purge_caches(true);
     }
     if (!empty($_POST['mark_done'])) {
         update_state([], 5, 6);
@@ -268,9 +373,7 @@ add_action('wp_ajax_awx_mig_create_dgb_blocks', function () {
         }
     }
 
-    if (function_exists('\DynamicGutenbergBlocks\dgb')) {
-        \DynamicGutenbergBlocks\dgb()->invalidate_registry();
-    }
+    purge_caches(true);
 
     update_state([], 5, 6);
     wp_send_json_success([
@@ -289,10 +392,17 @@ add_action('wp_ajax_awx_mig_scan_pages', function () {
     wp_send_json_success(['pages' => $pages]);
 });
 
+add_action('wp_ajax_awx_mig_list_backups', function () {
+    verify_ajax();
+    $pages = Migration_Blocks::scan_migrated_backups();
+    wp_send_json_success(['pages' => $pages]);
+});
+
 add_action('wp_ajax_awx_mig_replace_pages', function () {
     verify_ajax();
     $ids = json_decode(wp_unslash($_POST['post_ids'] ?? '[]'), true);
     $dry_run = !empty($_POST['dry_run']);
+    $from_backup = !empty($_POST['from_backup']);
     if (!is_array($ids) || empty($ids)) {
         wp_send_json_error(['message' => 'No post IDs provided.']);
     }
@@ -301,10 +411,13 @@ add_action('wp_ajax_awx_mig_replace_pages', function () {
     $mappings = $state['block_mappings'] ?? [];
     $results = [];
     foreach ($ids as $id) {
-        $results[] = Migration_Blocks::migrate_post_blocks((int) $id, $mappings, $dry_run);
+        $results[] = Migration_Blocks::migrate_post_blocks((int) $id, $mappings, $dry_run, $from_backup);
     }
 
     if (!$dry_run) {
+        if (!isset($_POST['purge_cache']) || !empty($_POST['purge_cache'])) {
+            purge_caches(false);
+        }
         update_state([], 7, 7);
     }
     wp_send_json_success(['results' => $results]);
@@ -316,6 +429,9 @@ add_action('wp_ajax_awx_mig_rollback_post', function () {
     $res = Migration_Blocks::rollback_post($post_id);
     if (!$res['ok']) {
         wp_send_json_error(['message' => $res['message']]);
+    }
+    if (!isset($_POST['purge_cache']) || !empty($_POST['purge_cache'])) {
+        purge_caches(false);
     }
     wp_send_json_success($res);
 });

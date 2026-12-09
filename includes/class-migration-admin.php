@@ -99,6 +99,7 @@ class Migration_Admin
                         <?php endforeach; ?>
                     </ul>
                     <div class="awx-mig-sidebar-actions">
+                        <button type="button" class="button button-secondary" id="awx-mig-purge-cache">Purge Block &amp; Global Cache</button>
                         <button type="button" class="button" id="awx-mig-reset-state">Reset Checklist</button>
                     </div>
                 </aside>
@@ -184,6 +185,7 @@ class Migration_Admin
                     </section>
 
                     <!-- STEP 5: Create New dgb/ Blocks -->
+                    <?php $step5_done = in_array(5, $state['completed_steps'], true); ?>
                     <section class="awx-mig-panel" data-step="5" style="display:none;">
                         <h2>5. Generate &amp; Publish New <code>dgb/</code> Blocks</h2>
                         <div class="awx-card">
@@ -191,8 +193,13 @@ class Migration_Admin
                             <p>
                                 <button type="button" class="button" id="awx-preview-dgb-sfcs">Generate SFC Previews</button>
                                 <button type="button" class="button button-primary" id="awx-create-all-dgb">Create / Update All <code>dgb/</code> Blocks</button>
+                                <button type="button" class="button button-primary awx-goto-step-6" style="<?php echo $step5_done ? '' : 'display:none;'; ?>">Continue to Step 6: Identify Pages →</button>
                             </p>
                             <div id="awx-dgb-preview-list"></div>
+                            <div id="awx-step5-next-bar" style="display:<?php echo $step5_done ? 'flex' : 'none'; ?>; margin-top:14px; padding-top:12px; border-top:1px solid #dcdcde; justify-content:space-between; align-items:center;">
+                                <span id="awx-step5-summary" class="description"><?php echo $step5_done ? 'Step 5 completed — dgb/ blocks are ready.' : ''; ?></span>
+                                <button type="button" class="button button-primary awx-goto-step-6">Continue to Step 6: Identify Pages →</button>
+                            </div>
                         </div>
                     </section>
 
@@ -219,12 +226,28 @@ class Migration_Admin
                         <div class="awx-card">
                             <p id="awx-step7-selection-summary" class="awx-status-info">No pages scanned yet. <a href="#" id="awx-back-to-step-6">Go to Step 6 to scan and select pages</a>.</p>
                             <p>Run a <strong>Dry-Run Diff</strong> to verify attribute mapping, then execute migration (automatic backup saved in <code>_awx_pre_migration_content</code>).</p>
-                            <p>
+                            <p class="awx-step7-actions">
                                 <button type="button" class="button" id="awx-btn-back-step-6">← Change Page Selection</button>
                                 <button type="button" class="button" id="awx-dry-run-selected">Dry-Run Selected Pages</button>
                                 <button type="button" class="button button-primary" id="awx-migrate-selected">Migrate Selected Pages</button>
+                                <span id="awx-step7-progress" style="display:none; align-items:center; gap:6px; margin-left:8px;">
+                                    <span class="spinner is-active" style="float:none; margin:0;"></span>
+                                    <span id="awx-step7-progress-text" class="description"></span>
+                                </span>
                             </p>
                             <div id="awx-migration-results"></div>
+                        </div>
+
+                        <div class="awx-card" id="awx-step7-backups-card">
+                            <h3>Restore or Re-Migrate from Saved ACF Backups</h3>
+                            <p>Migrated pages keep their original <code>acf/</code> blocks in <code>_awx_pre_migration_content</code>. After fixing migration code or mappings, you can <strong>Re-Migrate from ACF Backup</strong> directly (preserving the original ACF backup) or <strong>Restore to ACF</strong> to revert the page back to <code>acf/</code> blocks.</p>
+                            <p class="awx-step7-actions">
+                                <button type="button" class="button" id="awx-refresh-backups">Refresh Backed-Up Pages</button>
+                                <button type="button" class="button" id="awx-restore-selected-backups">Restore Selected to ACF</button>
+                                <button type="button" class="button" id="awx-dry-run-backups">Dry-Run from ACF Backup</button>
+                                <button type="button" class="button button-primary" id="awx-remigrate-backups">Re-Migrate from ACF Backup → DGB</button>
+                            </p>
+                            <div id="awx-step7-backups-list"><p class="description">Loading backed-up pages...</p></div>
                         </div>
                     </section>
                 </main>
@@ -234,6 +257,7 @@ class Migration_Admin
         <style>
             .awx-mig-layout { display: grid; grid-template-columns: 280px 1fr; gap: 20px; margin-top: 16px; align-items: start; }
             .awx-mig-sidebar { background: #fff; border: 1px solid #dcdcde; border-radius: 6px; padding: 14px; }
+            .awx-mig-sidebar-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid #dcdcde; }
             .awx-mig-checklist { list-style: none; margin: 0; padding: 0; }
             .awx-step-item { display: flex; gap: 10px; padding: 10px; border-radius: 4px; cursor: pointer; margin-bottom: 6px; border: 1px solid transparent; }
             .awx-step-item:hover { background: #f6f7f7; }
@@ -262,11 +286,16 @@ class Migration_Admin
             let state = <?php echo wp_json_encode($state); ?>;
             let discoveredBlocks = {};
             let scannedPages = [];
+            let backedUpPages = [];
 
             function showNotice(msg, type = 'success') {
                 const $n = $('#awx-mig-notice');
-                $n.removeClass('notice-success notice-error notice-warning').addClass('notice-' + type).show();
+                $n.removeClass('notice-success notice-error notice-warning notice-info').addClass('notice-' + type).show();
                 $n.find('p').text(msg);
+            }
+
+            function escHtml(str) {
+                return $('<div>').text(String(str ?? '')).html();
             }
 
             function goToStep(step) {
@@ -275,6 +304,9 @@ class Migration_Admin
                 $('.awx-step-item').removeClass('is-active');
                 $('.awx-step-item[data-step="' + step + '"]').addClass('is-active');
                 state.current_step = step;
+                if (parseInt(step, 10) === 7) {
+                    loadBackedUpPages();
+                }
             }
 
             function markStepDone(step) {
@@ -304,6 +336,24 @@ class Migration_Admin
             // Sidebar navigation
             $('#awx-mig-checklist').on('click', '.awx-step-item', function(){
                 goToStep(parseInt($(this).data('step'), 10));
+            });
+
+            // Purge Block & Global Cache
+            $('#awx-mig-purge-cache').on('click', function(){
+                const $btn = $(this);
+                const orig = $btn.text();
+                $btn.prop('disabled', true).text('Purging Caches...');
+                $.post(ajaxurl, { action: 'awx_mig_purge_caches', nonce: NONCE }, function(res){
+                    if (res && res.success) {
+                        showNotice(res.data.message || 'Purged block and global caches.');
+                    } else {
+                        showNotice((res && res.data && res.data.message) ? res.data.message : 'Cache purge failed.', 'error');
+                    }
+                }).fail(function(err){
+                    showNotice('Cache purge request failed (HTTP ' + (err.status || 'unknown') + ').', 'error');
+                }).always(function(){
+                    $btn.prop('disabled', false).text(orig);
+                });
             });
 
             // Reset
@@ -486,7 +536,7 @@ class Migration_Admin
                             slug: slug,
                             sfc: sfc,
                             recompile: (i === total - 1) ? 1 : 0,
-                            mark_done: (i === total - 1) ? 1 : 0
+                            mark_done: (i === total - 1 && failCount === 0) ? 1 : 0
                         });
                         if (res && res.success) {
                             okCount++;
@@ -505,9 +555,25 @@ class Migration_Admin
                 $btn.prop('disabled', false);
                 if (failCount === 0) {
                     markStepDone(5);
-                    showNotice('Created/updated all ' + okCount + ' dgb/ block(s) in aw_gb_blocks.');
+                    $('#awx-step5-summary').text('Created/updated all ' + okCount + ' dgb/ block(s) in aw_gb_blocks.');
+                    $('#awx-step5-next-bar').css('display', 'flex');
+                    $('.awx-goto-step-6').show();
+                    showNotice('Created/updated all ' + okCount + ' dgb/ block(s) in aw_gb_blocks and purged block & global caches. Click "Continue to Step 6" to identify pages.');
                 } else {
+                    if (okCount > 0) {
+                        $('#awx-step5-summary').text(okCount + ' of ' + total + ' dgb/ block(s) created/updated (' + failCount + ' failed).');
+                        $('#awx-step5-next-bar').css('display', 'flex');
+                        $('.awx-goto-step-6').show();
+                    }
                     showNotice('Created ' + okCount + ' block(s), ' + failCount + ' failed — check red status badges below.', 'warning');
+                }
+            });
+
+            $(document).on('click', '.awx-goto-step-6', function(){
+                goToStep(6);
+                const mainTop = $('.awx-mig-main').offset().top - 40;
+                if ($(window).scrollTop() > mainTop) {
+                    window.scrollTo({ top: Math.max(0, mainTop), behavior: 'smooth' });
                 }
             });
 
@@ -578,36 +644,251 @@ class Migration_Admin
                 return ids;
             }
 
-            // Step 7
-            function runPageMigration(dryRun) {
-                const ids = getSelectedPageIds();
-                if (!ids.length) {
-                    showNotice('Please select at least one page in Step 6 first.', 'warning');
-                    return;
-                }
-                ajax('awx_mig_replace_pages', { post_ids: JSON.stringify(ids), dry_run: dryRun ? 1 : 0 }, function(data){
-                    let html = '';
-                    for (const r of (data.results || [])) {
-                        html += '<div class="awx-card"><strong>Post #' + r.post_id + ':</strong> ' + r.message;
-                        if (r.dry_run && r.new_content) {
-                            html += '<div class="awx-diff-box">' + $('<div>').text(r.new_content).html() + '</div>';
-                        }
-                        html += '</div>';
+            function getSelectedBackupIds() {
+                const ids = [];
+                $('.awx-backup-check:checked').each(function(){ ids.push(parseInt($(this).val(), 10)); });
+                return ids;
+            }
+
+            function loadBackedUpPages() {
+                const $box = $('#awx-step7-backups-list');
+                if (!$box.length) return;
+                ajax('awx_mig_list_backups', {}, function(data){
+                    backedUpPages = data.pages || [];
+                    if (!backedUpPages.length) {
+                        $box.html('<p class="description">No pages with <code>_awx_pre_migration_content</code> backups found yet.</p>');
+                        return;
                     }
-                    $('#awx-migration-results').html(html);
-                    if (!dryRun) {
-                        markStepDone(7);
-                        showNotice('Migration completed for ' + ids.length + ' page(s).');
-                    } else {
-                        showNotice('Dry-run preview generated.');
+                    let html = '<table class="awx-map-table"><thead><tr>' +
+                        '<th><input type="checkbox" id="awx-check-all-backups" checked></th>' +
+                        '<th>ID</th><th>Title</th><th>Type</th><th>Original <code>acf/</code> Blocks</th><th>Current State</th><th>Action</th>' +
+                        '</tr></thead><tbody>';
+                    for (const p of backedUpPages) {
+                        const blkList = Object.entries(p.acf_blocks || {}).map(([k, v]) => k + ' (' + v + ')').join(', ') || '—';
+                        html += '<tr>' +
+                            '<td><input type="checkbox" class="awx-backup-check" value="' + p.ID + '" checked></td>' +
+                            '<td>' + p.ID + '</td>' +
+                            '<td><a href="' + escHtml(p.edit_url || '#') + '" target="_blank">' + escHtml(p.title) + '</a></td>' +
+                            '<td>' + escHtml(p.post_type) + '</td>' +
+                            '<td><code>' + escHtml(blkList) + '</code></td>' +
+                            '<td>' + escHtml(p.current_state || '') + '</td>' +
+                            '<td><button type="button" class="button button-small awx-rollback-btn" data-id="' + p.ID + '">Restore ACF</button></td>' +
+                            '</tr>';
                     }
+                    html += '</tbody></table>';
+                    $box.html(html);
                 });
             }
 
-            $('#awx-dry-run-selected').on('click', function(){ runPageMigration(true); });
+            $(document).on('change', '#awx-check-all-backups', function(){
+                $('.awx-backup-check').prop('checked', $(this).is(':checked'));
+            });
+
+            function setStep7Busy(busy, activeSelector, busyLabel) {
+                const selectors = [
+                    '#awx-dry-run-selected',
+                    '#awx-migrate-selected',
+                    '#awx-btn-back-step-6',
+                    '#awx-refresh-backups',
+                    '#awx-restore-selected-backups',
+                    '#awx-dry-run-backups',
+                    '#awx-remigrate-backups'
+                ];
+                for (const sel of selectors) {
+                    const $el = $(sel);
+                    if (busy) {
+                        if ($el.data('orig-text') === undefined) {
+                            $el.data('orig-text', $el.text());
+                        }
+                        $el.prop('disabled', true);
+                        if (sel === activeSelector && busyLabel) {
+                            $el.text(busyLabel);
+                        }
+                    } else {
+                        if ($el.data('orig-text') !== undefined) {
+                            $el.text($el.data('orig-text'));
+                        }
+                        $el.prop('disabled', false);
+                    }
+                }
+            }
+
+            // Step 7
+            async function runPageMigration(dryRun, fromBackup = false) {
+                const ids = fromBackup ? getSelectedBackupIds() : getSelectedPageIds();
+                if (!ids.length) {
+                    showNotice(fromBackup ? 'Please select at least one backed-up page below.' : 'Please select at least one page in Step 6 first.', 'warning');
+                    return;
+                }
+
+                const total = ids.length;
+                const $progress = $('#awx-step7-progress');
+                const $progressText = $('#awx-step7-progress-text');
+                const activeBtn = fromBackup
+                    ? (dryRun ? '#awx-dry-run-backups' : '#awx-remigrate-backups')
+                    : (dryRun ? '#awx-dry-run-selected' : '#awx-migrate-selected');
+                const busyLabel = dryRun ? 'Running Dry-Run...' : (fromBackup ? 'Re-Migrating...' : 'Migrating...');
+
+                setStep7Busy(true, activeBtn, busyLabel);
+
+                const actionLabel = dryRun ? (fromBackup ? 'Backup dry-run' : 'Dry-run') : (fromBackup ? 'Re-migration from ACF backup' : 'Migration');
+                $progressText.text('Starting ' + actionLabel.toLowerCase() + ' for ' + total + ' page(s)...');
+                $progress.css('display', 'inline-flex');
+                showNotice(actionLabel + ' started for ' + total + ' selected page(s)...', 'info');
+
+                const pageMap = {};
+                for (const p of (fromBackup ? backedUpPages : scannedPages)) {
+                    pageMap[p.ID] = p;
+                }
+
+                const $results = $('#awx-migration-results').empty();
+                for (const id of ids) {
+                    const title = (pageMap[id] && pageMap[id].title) ? (' — ' + pageMap[id].title) : '';
+                    const $card = $('<div class="awx-card"></div>').attr('data-post-id', id);
+                    $card.append('<div style="display:flex; justify-content:space-between; align-items:center; gap:8px;"><div><strong>Post #' + id + escHtml(title) + ':</strong> <span class="awx-mig-page-status"><em>Queued...</em></span></div><span class="awx-mig-page-actions"></span></div>');
+                    $card.append('<div class="awx-mig-page-detail"></div>');
+                    $results.append($card);
+                }
+
+                let okCount = 0;
+                let failCount = 0;
+
+                for (let i = 0; i < total; i++) {
+                    const id = ids[i];
+                    const $card = $results.find('.awx-card[data-post-id="' + id + '"]');
+                    const $status = $card.find('.awx-mig-page-status');
+                    const $actions = $card.find('.awx-mig-page-actions');
+                    const $detail = $card.find('.awx-mig-page-detail');
+
+                    $progressText.text((dryRun ? 'Dry-run ' : (fromBackup ? 'Re-migrating ' : 'Migrating ')) + (i + 1) + ' of ' + total + ' page(s)...');
+                    $status.html('<em>' + (dryRun ? 'Previewing...' : 'Migrating...') + '</em>');
+
+                    try {
+                        const res = await $.post(ajaxurl, {
+                            action: 'awx_mig_replace_pages',
+                            nonce: NONCE,
+                            post_ids: JSON.stringify([id]),
+                            dry_run: dryRun ? 1 : 0,
+                            from_backup: fromBackup ? 1 : 0,
+                            purge_cache: (!dryRun && i === total - 1) ? 1 : 0
+                        });
+                        if (res && res.success) {
+                            const r = (res.data && res.data.results && res.data.results[0]) || {};
+                            if (r.ok === false) {
+                                failCount++;
+                                $status.html('<span class="awx-status-warn">✗ ' + escHtml(r.message || 'Failed') + '</span>');
+                            } else {
+                                okCount++;
+                                $status.html('<span class="awx-status-ok">✓ ' + escHtml(r.message || 'Done') + '</span>');
+                                if (!dryRun && r.changed > 0) {
+                                    $actions.html('<button type="button" class="button button-small awx-rollback-btn" data-id="' + id + '">Restore ACF</button>');
+                                }
+                                if (r.dry_run && r.new_content) {
+                                    $detail.html('<div class="awx-diff-box">' + escHtml(r.new_content) + '</div>');
+                                }
+                            }
+                        } else {
+                            failCount++;
+                            const msg = (res && res.data && res.data.message) ? res.data.message : 'Request failed.';
+                            $status.html('<span class="awx-status-warn">✗ ' + escHtml(msg) + '</span>');
+                        }
+                    } catch (err) {
+                        failCount++;
+                        $status.html('<span class="awx-status-warn">✗ HTTP/Network error (' + escHtml(err.status || 'unknown') + ')</span>');
+                    }
+                }
+
+                $progress.hide();
+                setStep7Busy(false);
+
+                if (!dryRun) {
+                    loadBackedUpPages();
+                }
+
+                if (failCount === 0) {
+                    if (!dryRun) {
+                        markStepDone(7);
+                        showNotice(actionLabel + ' completed for ' + okCount + ' page(s) and purged block & global caches.');
+                    } else {
+                        showNotice(actionLabel + ' preview generated for ' + okCount + ' page(s).');
+                    }
+                } else {
+                    showNotice(actionLabel + ' finished: ' + okCount + ' succeeded, ' + failCount + ' failed — check details below.', 'warning');
+                }
+            }
+
+            async function restoreSelectedBackups() {
+                const ids = getSelectedBackupIds();
+                if (!ids.length) {
+                    showNotice('Please select at least one backed-up page below to restore.', 'warning');
+                    return;
+                }
+                if (!confirm('Restore ' + ids.length + ' selected page(s) back to their original ACF block content?')) return;
+
+                const total = ids.length;
+                const $progress = $('#awx-step7-progress');
+                const $progressText = $('#awx-step7-progress-text');
+                setStep7Busy(true, '#awx-restore-selected-backups', 'Restoring ACF...');
+                $progressText.text('Starting ACF restore for ' + total + ' page(s)...');
+                $progress.css('display', 'inline-flex');
+                showNotice('Restoring ' + total + ' page(s) back to original ACF blocks...', 'info');
+
+                const pageMap = {};
+                for (const p of backedUpPages) {
+                    pageMap[p.ID] = p;
+                }
+                const $results = $('#awx-migration-results').empty();
+
+                let okCount = 0;
+                let failCount = 0;
+                for (let i = 0; i < total; i++) {
+                    const id = ids[i];
+                    const title = (pageMap[id] && pageMap[id].title) ? (' — ' + pageMap[id].title) : '';
+                    const $card = $('<div class="awx-card"></div>');
+                    $progressText.text('Restoring ' + (i + 1) + ' of ' + total + ' page(s)...');
+                    try {
+                        const res = await $.post(ajaxurl, {
+                            action: 'awx_mig_rollback_post',
+                            nonce: NONCE,
+                            post_id: id,
+                            purge_cache: (i === total - 1) ? 1 : 0
+                        });
+                        if (res && res.success) {
+                            okCount++;
+                            $card.html('<strong>Post #' + id + escHtml(title) + ':</strong> <span class="awx-status-ok">✓ ' + escHtml(res.data.message) + '</span>');
+                        } else {
+                            failCount++;
+                            const msg = (res && res.data && res.data.message) ? res.data.message : 'Restore failed.';
+                            $card.html('<strong>Post #' + id + escHtml(title) + ':</strong> <span class="awx-status-warn">✗ ' + escHtml(msg) + '</span>');
+                        }
+                    } catch (err) {
+                        failCount++;
+                        $card.html('<strong>Post #' + id + escHtml(title) + ':</strong> <span class="awx-status-warn">✗ HTTP/Network error (' + escHtml(err.status || 'unknown') + ')</span>');
+                    }
+                    $results.append($card);
+                }
+
+                $progress.hide();
+                setStep7Busy(false);
+                loadBackedUpPages();
+                if (failCount === 0) {
+                    showNotice('Restored ' + okCount + ' page(s) to original ACF blocks and purged caches.');
+                } else {
+                    showNotice('Restored ' + okCount + ' page(s), ' + failCount + ' failed.', 'warning');
+                }
+            }
+
+            $('#awx-dry-run-selected').on('click', function(){ runPageMigration(true, false); });
             $('#awx-migrate-selected').on('click', function(){
                 if (!confirm('Replace acf/ blocks with dgb/ blocks on the selected pages? Backups will be saved.')) return;
-                runPageMigration(false);
+                runPageMigration(false, false);
+            });
+            $('#awx-refresh-backups').on('click', function(){ loadBackedUpPages(); });
+            $('#awx-restore-selected-backups').on('click', function(){ restoreSelectedBackups(); });
+            $('#awx-dry-run-backups').on('click', function(){ runPageMigration(true, true); });
+            $('#awx-remigrate-backups').on('click', function(){
+                if (!confirm('Re-parse saved ACF backups into dgb/ blocks for the selected pages? Original ACF backups are preserved.')) return;
+                runPageMigration(false, true);
             });
 
             $(document).on('click', '.awx-rollback-btn', function(){
@@ -615,7 +896,10 @@ class Migration_Admin
                 if (!confirm('Restore Post #' + id + ' to its pre-migration content?')) return;
                 ajax('awx_mig_rollback_post', { post_id: id }, function(data){
                     showNotice(data.message);
-                    $('#awx-scan-pages').trigger('click');
+                    loadBackedUpPages();
+                    if ($('#awx-pages-list-container table').length) {
+                        $('#awx-scan-pages').trigger('click');
+                    }
                 });
             });
         })(jQuery);
