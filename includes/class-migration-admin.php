@@ -440,7 +440,18 @@ class Migration_Admin
                     const saved = (state.block_mappings && state.block_mappings[name]) || {};
                     const dgbSlug = b.dgb_slug || b.slug.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
                     const target = saved.target || ('dgb/' + dgbSlug);
-                    const fmap = Object.assign({}, b.suggested_mapping || {}, saved.field_map || {});
+                    const savedMap = Object.assign({}, saved.field_map || {});
+                    const repNames = Object.keys(b.repeaters || {});
+                    const repSubNames = new Set(Object.values(b.repeaters || {}).flat());
+                    const topFields = new Set(b.fields || []);
+                    for (const k of Object.keys(savedMap)) {
+                        const isRepRow = repNames.some(rn => new RegExp('^' + rn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '_\\d+_').test(k));
+                        const isLeakedSub = repSubNames.has(k) && !topFields.has(k);
+                        if (isRepRow || isLeakedSub) {
+                            delete savedMap[k];
+                        }
+                    }
+                    const fmap = Object.assign({}, b.suggested_mapping || {}, savedMap);
                     const extra = saved.extra_attrs || {};
                     html += '<tr data-acf="' + name + '">' +
                         '<td><strong>' + name + '</strong><br><small>' + (b.title || '') + '</small></td>' +

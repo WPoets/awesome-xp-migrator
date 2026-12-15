@@ -785,16 +785,16 @@ EOT;
         $css[] = '  .p-medium-gap { margin-bottom: 0.75em; }';
         $css[] = '  .p-large-gap { margin-bottom: 1em; }';
 
-        // Gaps and Padding (1..10 -> --awx-space-*)
+        // Gaps (vertical spacer divs in site-skin) and Padding (1..10 -> --awx-space-*)
         $css[] = '';
-        $css[] = '  /* Legacy Gap & Padding Classes */';
+        $css[] = '  /* Legacy Gap Spacer & Padding Classes */';
         $space_steps = [
             1 => '05', 2 => '1', 3 => '2', 4 => '25', 5 => '3',
             6 => '4',  7 => '5', 8 => '6', 9 => '8',  10 => '10',
         ];
         foreach ($space_steps as $idx => $step) {
             $var = "var(--awx-space-{$step})";
-            $css[] = "  .gap-{$idx} { gap: {$var}; }";
+            $css[] = "  .gap-{$idx} { height: {$var}; }";
             $css[] = "  .pad-{$idx} { padding: {$var}; }";
             $css[] = "  .pad-y-{$idx} { padding-top: {$var}; padding-bottom: {$var}; }";
             $css[] = "  .pad-x-{$idx} { padding-left: {$var}; padding-right: {$var}; }";
@@ -809,6 +809,13 @@ EOT;
         $css[] = '  .br-10 { border-radius: var(--awx-radius-md, 10px); }';
         $css[] = '  .br-50 { border-radius: var(--awx-radius-full, 50%); }';
 
+        $css[] = '}';
+        $css[] = '';
+        $css[] = '/* Prevent FSE contentSize (48rem) from squeezing migrated legacy .container blocks */';
+        $css[] = '.is-layout-constrained > .wp-block-monomyth-ae-content-layout:has([class*="wp-block-dgb-"]),';
+        $css[] = '.is-layout-constrained > [class*="wp-block-dgb-"]:has(.container) {';
+        $css[] = '  max-width: 100%;';
+        $css[] = '  width: 100%;';
         $css[] = '}';
 
         return implode("\n", $css);

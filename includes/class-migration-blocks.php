@@ -154,12 +154,50 @@ class Migration_Blocks
         foreach ($inventory as $full => &$item) {
             $item['acf_fields'] = self::fetch_acf_pro_fields_for_block($full);
 
+            // Collect known repeater subfield names/keys so observed companion keys from repeater rows
+            // never leak into top-level `fields` or `acf_fields`.
+            $repeater_sub_names = [];
+            $repeater_sub_keys = [];
+            $collect_rep_subs = function (array $sub_map) use (&$collect_rep_subs, &$repeater_sub_names, &$repeater_sub_keys): void {
+                foreach ($sub_map as $sn => $sm) {
+                    $repeater_sub_names[] = (string) $sn;
+                    if (!empty($sm['key'])) {
+                        $repeater_sub_keys[] = (string) $sm['key'];
+                    }
+                    if (!empty($sm['sub_fields']) && is_array($sm['sub_fields'])) {
+                        $collect_rep_subs($sm['sub_fields']);
+                    }
+                }
+            };
+            foreach ($item['acf_fields'] as $f_name => $f_meta) {
+                if (($f_meta['type'] ?? '') === 'repeater' && !empty($f_meta['sub_fields'])) {
+                    $collect_rep_subs($f_meta['sub_fields']);
+                    $sub_names = array_keys($f_meta['sub_fields']);
+                    $item['repeaters'][$f_name] = array_values(array_unique(
+                        array_merge($item['repeaters'][$f_name] ?? [], $sub_names)
+                    ));
+                }
+            }
+            foreach ($item['repeaters'] as $rep_subs) {
+                foreach ($rep_subs as $sn) {
+                    $repeater_sub_names[] = (string) $sn;
+                }
+            }
+            $repeater_sub_names = array_values(array_unique($repeater_sub_names));
+            $repeater_sub_keys  = array_values(array_unique($repeater_sub_keys));
+
             // Also resolve any field_<key> references observed directly in block data (handles
             // blocks stored with raw field_xxx keys or field groups missed by block location lookup).
             foreach (($item['_observed_field_keys'] ?? []) as $obs_name => $obs_key) {
+                if (in_array($obs_key, $repeater_sub_keys, true)) {
+                    continue;
+                }
                 if (!isset($item['acf_fields'][$obs_name])) {
                     $resolved = self::resolve_acf_field_by_key($obs_key);
                     if ($resolved) {
+                        if (in_array($resolved['name'], $repeater_sub_names, true) && !isset($item['acf_fields'][$resolved['name']])) {
+                            continue;
+                        }
                         $item['acf_fields'][$resolved['name']] = $resolved;
                         if ($obs_name !== $resolved['name']) {
                             $item['acf_fields'][$obs_name] = $resolved;
@@ -169,14 +207,16 @@ class Migration_Blocks
             }
             unset($item['_observed_field_keys']);
 
+            $top_acf_names = [];
             foreach ($item['acf_fields'] as $f_name => $f_meta) {
                 if (($f_meta['type'] ?? '') === 'repeater' && !empty($f_meta['sub_fields'])) {
                     $sub_names = array_keys($f_meta['sub_fields']);
                     $item['repeaters'][$f_name] = array_values(array_unique(
                         array_merge($item['repeaters'][$f_name] ?? [], $sub_names)
                     ));
-                } else {
+                } elseif (!in_array($f_name, $repeater_sub_names, true)) {
                     $item['fields'][] = $f_name;
+                    $top_acf_names[] = $f_name;
                 }
             }
 
@@ -185,18 +225,37 @@ class Migration_Blocks
                 if ($src['found']) {
                     $item['legacy_template'] = $src['template_body'];
                     foreach ($src['fields'] as $f) {
-                        if (!isset($item['repeaters'][$f])) {
+                        if (!isset($item['repeaters'][$f]) && !in_array($f, $repeater_sub_names, true)) {
                             $item['fields'][] = $f;
                         }
                     }
                 }
             }
+
+            // Prune any repeater count keys, repeater-row flattened keys (`<rep>_<idx>_...`),
+            // or pure repeater subfield names from top-level `fields`.
+            $rep_names = array_keys($item['repeaters']);
+            $item['fields'] = array_values(array_filter(array_unique($item['fields']), function ($f) use ($rep_names, $repeater_sub_names, $top_acf_names) {
+                if (in_array($f, $rep_names, true)) {
+                    return false;
+                }
+                if (in_array($f, $repeater_sub_names, true) && !in_array($f, $top_acf_names, true)) {
+                    return false;
+                }
+                foreach ($rep_names as $rn) {
+                    if (preg_match('/^' . preg_quote($rn, '/') . '_\d+_/', (string) $f)) {
+                        return false;
+                    }
+                }
+                return true;
+            }));
+
             $dgb_slug = self::sanitize_block_slug($item['slug']);
             $existing = $dgb_slug !== '' ? self::find_post_by_slug_and_type($dgb_slug, 'aw_gb_blocks') : null;
             $item['dgb_slug'] = $dgb_slug;
             $item['dgb_exists'] = (bool) $existing;
-            $item['fields'] = array_values(array_unique($item['fields']));
             $item['array_fields'] = array_values(array_unique($item['array_fields'] ?? []));
+            $item['nested_repeaters'] = $item['nested_repeaters'] ?? [];
             $item['suggested_mapping'] = self::infer_dgb_attribute_mapping($item['fields'], $item['repeaters']);
         }
         unset($item);
@@ -250,6 +309,13 @@ class Migration_Blocks
                         $inventory[$name]['repeaters'][$rep_name] = array_values(array_unique(
                             array_merge($inventory[$name]['repeaters'][$rep_name], $subkeys)
                         ));
+                    }
+                    foreach (($parsed['nested_repeaters'] ?? []) as $rep_name => $nested_map) {
+                        foreach ($nested_map as $nested_sub => $nested_keys) {
+                            $inventory[$name]['nested_repeaters'][$rep_name][$nested_sub] = array_values(array_unique(
+                                array_merge($inventory[$name]['nested_repeaters'][$rep_name][$nested_sub] ?? [], $nested_keys)
+                            ));
+                        }
                     }
                 }
             }
@@ -331,28 +397,47 @@ class Migration_Blocks
 
     /**
      * Clean ACF block `data` array by removing `_field` keys, resolving raw `field_<key>` keys,
-     * and detecting repeaters.
+     * and recursively parsing 1-level and nested ACF repeaters (including underscore repeater names).
      *
-     * @return array{scalar_keys:string[], repeaters:array<string, string[]>, values:array, field_keys:array<string, string>, raw_aliases:array<string, string>}
+     * @return array{scalar_keys:string[], repeaters:array<string, string[]>, nested_repeaters:array<string, array<string, string[]>>, values:array, field_keys:array<string, string>, raw_aliases:array<string, string>}
      */
     public static function extract_clean_acf_fields(array $data): array
     {
         $scalar_keys = [];
         $repeaters = [];
+        $nested_repeaters = [];
         $values = [];
-        $repeater_rows = [];
+        $raw_repeater_rows = [];
         $field_keys = [];
         $key_to_name = [];
         $raw_aliases = [];
 
-        // First pass: extract companion `_fieldname => field_xxx` pairs
+        // Identify prefixes that correspond to ACF repeaters (count key `<rep>` or row 0 `<rep>_0_...`)
+        $is_repeater_prefix = function (string $prefix) use ($data): bool {
+            if (isset($data[$prefix]) && is_numeric($data[$prefix])) {
+                return true;
+            }
+            $head = $prefix . '_0_';
+            foreach ($data as $dk => $_dv) {
+                if (is_string($dk) && strpos($dk, $head) === 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // First pass: extract top-level companion `_fieldname => field_xxx` pairs (skip repeater-row keys)
         foreach ($data as $k => $v) {
             if (is_string($k) && strpos($k, '_') === 0 && is_string($v) && preg_match('/^field_[a-zA-Z0-9]+$/', $v)) {
                 $clean_name = substr($k, 1);
-                if ($clean_name !== '') {
-                    $field_keys[$clean_name] = $v;
-                    $key_to_name[$v] = $clean_name;
+                if ($clean_name === '') {
+                    continue;
                 }
+                if (preg_match('/^([a-zA-Z0-9_-]+?)_(\d+)_([a-zA-Z0-9_-]+)$/', $clean_name, $rm) && $is_repeater_prefix($rm[1])) {
+                    continue;
+                }
+                $field_keys[$clean_name] = $v;
+                $key_to_name[$v] = $clean_name;
             }
         }
 
@@ -373,21 +458,22 @@ class Migration_Blocks
         };
 
         foreach ($data as $k => $v) {
-            if (!is_string($k) || strpos($k, '_') === 0) {
+            if (!is_string($k)) {
                 continue;
             }
-            // Detect ACF repeater pattern: `<prefix>_<digits>_<subkey>`
-            if (preg_match('/^([a-zA-Z0-9-]+)_(\d+)_([a-zA-Z0-9_-]+)$/', $k, $m)) {
+            $is_meta_underscore = strpos($k, '_') === 0;
+            $check_k = $is_meta_underscore ? substr($k, 1) : $k;
+
+            // Detect ACF repeater pattern (supports underscores in repeater name and nested repeaters)
+            if (preg_match('/^([a-zA-Z0-9_-]+?)_(\d+)_([a-zA-Z0-9_-]+)$/', $check_k, $m) && $is_repeater_prefix($m[1])) {
                 $rep = $resolve_key($m[1]);
                 $idx = (int) $m[2];
-                $sub = $resolve_key($m[3]);
-                if (!isset($repeaters[$rep])) {
-                    $repeaters[$rep] = [];
-                }
-                if (!in_array($sub, $repeaters[$rep], true)) {
-                    $repeaters[$rep][] = $sub;
-                }
-                $repeater_rows[$rep][$idx][$sub] = $v;
+                $sub_key = ($is_meta_underscore ? '_' : '') . $m[3];
+                $raw_repeater_rows[$rep][$idx][$sub_key] = $v;
+                continue;
+            }
+
+            if ($is_meta_underscore) {
                 continue;
             }
 
@@ -401,19 +487,44 @@ class Migration_Blocks
             }
         }
 
-        // Remove the repeater count scalar if we also found its rows
-        foreach ($repeater_rows as $rep => $rows) {
+        // Recursively parse repeater rows (supports 2+ level nested repeaters like parent_tabs -> child_tabs)
+        foreach ($raw_repeater_rows as $rep => $rows) {
             ksort($rows);
-            $values[$rep] = array_values($rows);
+            $parsed_rows = [];
+            $subkeys = [];
+            foreach ($rows as $row_data) {
+                $sub_parsed = self::extract_clean_acf_fields($row_data);
+                $parsed_rows[] = $sub_parsed['values'];
+                foreach (array_keys($sub_parsed['values']) as $sk) {
+                    if (!in_array($sk, $subkeys, true)) {
+                        $subkeys[] = $sk;
+                    }
+                }
+                foreach ($sub_parsed['repeaters'] as $nested_rep => $nested_subs) {
+                    $nested_repeaters[$rep][$nested_rep] = array_values(array_unique(
+                        array_merge($nested_repeaters[$rep][$nested_rep] ?? [], $nested_subs)
+                    ));
+                }
+                foreach (($sub_parsed['nested_repeaters'] ?? []) as $nr_k => $nr_map) {
+                    foreach ($nr_map as $nr_sub => $nr_subs) {
+                        $nested_repeaters[$nr_k][$nr_sub] = array_values(array_unique(
+                            array_merge($nested_repeaters[$nr_k][$nr_sub] ?? [], $nr_subs)
+                        ));
+                    }
+                }
+            }
+            $repeaters[$rep] = $subkeys;
+            $values[$rep] = $parsed_rows;
             $scalar_keys = array_values(array_diff($scalar_keys, [$rep]));
         }
 
         return [
-            'scalar_keys' => array_values(array_unique($scalar_keys)),
-            'repeaters'   => $repeaters,
-            'values'      => $values,
-            'field_keys'  => $field_keys,
-            'raw_aliases' => $raw_aliases,
+            'scalar_keys'      => array_values(array_unique($scalar_keys)),
+            'repeaters'        => $repeaters,
+            'nested_repeaters' => $nested_repeaters,
+            'values'           => $values,
+            'field_keys'       => $field_keys,
+            'raw_aliases'      => $raw_aliases,
         ];
     }
 
@@ -650,44 +761,107 @@ class Migration_Blocks
             (string) $rewritten
         );
 
-        // Rewrite remaining attribute/expression references like `template.data.select_post` -> `template.content.select_post`
-        $rewritten = preg_replace_callback(
-            '/\btemplate\.data\.([a-zA-Z0-9_-]+)/',
-            function ($m) use ($resolve_attr) {
-                return 'template.' . $resolve_attr($m[1]);
-            },
+        // Detect whether the template explicitly constructs its own local `template.data` array
+        // (e.g. `[arr.create set="template.data"]` or `o.set="template.data"`). If so, preserve
+        // writes/reads of that local `template.data` (like `[aw2.set template.data.fields.new ...]`
+        // and `data="{template.data}"`) so `template.content` attributes are never overwritten.
+        $has_local_template_data = (bool) preg_match(
+            '/\b(?:o\.)?set\s*=\s*[\'"]template\.data[\'"]/i',
             (string) $rewritten
         );
 
-        // Rewrite bare `template.data` (not followed by `.`) -> `template.content` (e.g. data="{template.data}")
-        $rewritten = preg_replace('/\btemplate\.data\b(?!\.)/', 'template.content', (string) $rewritten);
-        $rewritten = preg_replace('/\[template\.get\s+data\s*\/?\]/i', '[template.get content /]', (string) $rewritten);
+        if (!$has_local_template_data) {
+            // Rewrite remaining attribute/expression references like `template.data.select_post` -> `template.content.select_post`
+            $rewritten = preg_replace_callback(
+                '/\btemplate\.data\.([a-zA-Z0-9_-]+)/',
+                function ($m) use ($resolve_attr) {
+                    return 'template.' . $resolve_attr($m[1]);
+                },
+                (string) $rewritten
+            );
 
-        // Collect known post-select attribute names to identify loops over post-select items
-        $post_select_attrs = [];
+            // Rewrite bare `template.data` reads (e.g. data="{template.data}") -> `template.content`,
+            // preserving output targets like `set="template.data"` / `o.set="template.data"`.
+            $rewritten = preg_replace_callback(
+                '/(?:(\b(?:o\.)?set|\bmain)\s*=\s*[\'"])?\btemplate\.data\b(?!\.)/i',
+                function ($m) {
+                    return !empty($m[1]) ? $m[0] : 'template.content';
+                },
+                (string) $rewritten
+            );
+            $rewritten = preg_replace('/\[template\.get\s+data\s*\/?\]/i', '[template.get content /]', (string) $rewritten);
+        }
+
+        // Collect known post-select sources and query-result variables so we ONLY rewrite
+        // loops iterating DGB `post-select` `{id, title, url}` items — never `query.posts_builder`
+        // (`*.posts`) or `mysqli`/`query.get_posts` WP_Post loops.
+        $post_select_sources = [];
+        $non_ps_sources = [];
         foreach ($acf_fields as $fname => $fmeta) {
-            if (in_array($fmeta['type'] ?? '', ['post_object', 'relationship'], true)) {
-                $post_select_attrs[] = $resolve_attr((string) $fname);
+            $ftype = $fmeta['type'] ?? '';
+            $attr  = $resolve_attr((string) $fname);
+            if (in_array($ftype, ['post_object', 'relationship'], true)) {
+                $post_select_sources[] = $attr;
+                $post_select_sources[] = 'template.' . $attr;
+            } elseif (in_array($ftype, ['taxonomy', 'repeater'], true)) {
+                $non_ps_sources[] = $attr;
+                $non_ps_sources[] = 'template.' . $attr;
+            }
+        }
+        foreach ($post_select_sources as $ps_attr) {
+            if (preg_match_all('/\[template\.get\s+' . preg_quote($ps_attr, '/') . '\b[^\]]*\b(?:o\.)?set=[\'"]([^\'"]+)[\'"]/i', (string) $rewritten, $am)) {
+                foreach ($am[1] as $var) {
+                    $post_select_sources[] = $var;
+                }
+            }
+        }
+        foreach ($non_ps_sources as $nps_attr) {
+            if (preg_match_all('/\[template\.get\s+' . preg_quote($nps_attr, '/') . '\b[^\]]*\b(?:o\.)?set=[\'"]([^\'"]+)[\'"]/i', (string) $rewritten, $am)) {
+                foreach ($am[1] as $var) {
+                    $non_ps_sources[] = $var;
+                }
             }
         }
 
-        // Rewrite post-select / WP_Post loops to use DGB's {id, title, url} + query.get_post / query.get_post_meta
+        $query_result_vars = [];
+        if (preg_match_all('/\[(?:query\.(?:posts_builder|get_posts|get_post_terms)|mysqli\.[^\s\]]+)\b[^\]]*\b(?:o\.)?set=[\'"]([^\'"]+)[\'"]/i', (string) $rewritten, $qm)) {
+            foreach ($qm[1] as $qv) {
+                $query_result_vars[] = $qv;
+            }
+        }
+
+        // Rewrite post-select loops to use DGB's {id, title, url} + query.get_post / query.get_post_meta
         $rewritten = preg_replace_callback(
             '/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is',
-            function ($m) use ($post_select_attrs) {
+            function ($m) use ($post_select_sources, $non_ps_sources, $query_result_vars) {
                 $iter   = $m[1];
-                $source = $m[2];
+                $source = trim($m[2]);
                 $body   = $m[3];
                 $iq     = preg_quote($iter, '/');
 
+                if (preg_match('/\.posts\b/', $source)) {
+                    return $m[0];
+                }
+                foreach ($query_result_vars as $qv) {
+                    if ($source === $qv || strpos($source, $qv . '.') === 0) {
+                        return $m[0];
+                    }
+                }
+                foreach ($non_ps_sources as $nps) {
+                    if ($source === $nps || strpos($source, $nps . '.') === 0) {
+                        return $m[0];
+                    }
+                }
+
                 $is_ps_loop = false;
-                foreach ($post_select_attrs as $ps_attr) {
-                    if (strpos($source, $ps_attr) !== false) {
+                foreach ($post_select_sources as $ps_src) {
+                    if ($source === $ps_src || strpos($source, $ps_src . '.') === 0) {
                         $is_ps_loop = true;
                         break;
                     }
                 }
-                if (!$is_ps_loop && preg_match('/@' . $iq . '\.item\.(post_title|post_content|post_excerpt|post_name|post_date|meta\.)|\bphp\.get_post_thumbnail_id\b|\bphp\.get_permalink\b/i', $body)) {
+                $uncommented_body = (string) preg_replace('/\/\/\*\*.*?\*\*\/\//s', '', $body);
+                if (!$is_ps_loop && preg_match('/@' . $iq . '\.item\.(post_title|post_content|post_excerpt|post_name|post_date|meta\.)|\bphp\.get_post_thumbnail_id\b|\bphp\.get_permalink\b/i', $uncommented_body)) {
                     $is_ps_loop = true;
                 }
 
@@ -710,7 +884,7 @@ class Migration_Blocks
                 );
 
                 $prepends = [];
-                if (preg_match('/@' . $iq . '\.item\.(post_content|post_excerpt|post_name|post_date|post_status|post_type|post_author)\b/', $body)) {
+                if (preg_match('/@' . $iq . '\.item\.(post_content|post_excerpt|post_name|post_date|post_status|post_type|post_author)\b/', $uncommented_body)) {
                     if (strpos($body, '[query.get_post ') === false) {
                         $prepends[] = "{$indent}[query.get_post post_id=\"{@{$iter}.item.id}\" o.set=\"do.@post\" /]";
                     }
@@ -721,7 +895,7 @@ class Migration_Blocks
                     );
                 }
 
-                if (preg_match_all('/@' . $iq . '\.item\.meta\.([a-zA-Z0-9_-]+)/', (string) $body, $mm)) {
+                if (preg_match_all('/@' . $iq . '\.item\.meta\.([a-zA-Z0-9_-]+)/', $uncommented_body, $mm)) {
                     $meta_keys = array_values(array_unique($mm[1]));
                     foreach ($meta_keys as $mk) {
                         if (strpos((string) $body, "o.set=\"do.@{$mk}\"") === false) {
@@ -816,8 +990,8 @@ class Migration_Blocks
     }
 
     /**
-     * Build a single DGB control definition array with proper array/boolean/string defaults
-     * and type-specific properties (`post-select`, `taxonomy-select`, `select`, etc.).
+     * Build a single DGB control definition array (recursing into nested `row_repeater` controls)
+     * with proper array/boolean/string defaults and type-specific properties.
      */
     private static function build_dgb_control_def(
         string $name,
@@ -825,8 +999,47 @@ class Migration_Blocks
         string $type,
         array $acf_meta = [],
         bool $is_observed_array = false,
-        string $attr_name = ''
+        string $attr_name = '',
+        array $repeater_subkeys = [],
+        array $nested_repeaters = []
     ): array {
+        if ($type === 'row_repeater') {
+            $sub_fields = [];
+            $sub_meta_map = $acf_meta['sub_fields'] ?? [];
+            $sub_keys = !empty($repeater_subkeys) ? $repeater_subkeys : array_keys($sub_meta_map);
+            foreach ($sub_keys as $sub) {
+                $sf_meta = $sub_meta_map[$sub] ?? [];
+                $sf_type = self::map_acf_type_to_dgb((string) ($sf_meta['type'] ?? 'text'), (string) $sub);
+                if ($sf_type === 'text' && isset($nested_repeaters[$sub])) {
+                    $sf_type = 'row_repeater';
+                }
+                $sf_label = !empty($sf_meta['label']) ? (string) $sf_meta['label'] : ucwords(str_replace(['_', '-'], ' ', $sub));
+                $sub_fields[] = self::build_dgb_control_def(
+                    sanitize_key($sub),
+                    $sf_label,
+                    $sf_type,
+                    $sf_meta,
+                    false,
+                    '',
+                    $nested_repeaters[$sub] ?? [],
+                    $nested_repeaters
+                );
+            }
+            $def = [
+                'type'            => 'row_repeater',
+                'name'            => $name,
+                'label'           => $label,
+                'repeater_fields' => $sub_fields,
+            ];
+            if ($attr_name !== '') {
+                $def['attr_name'] = $attr_name;
+            }
+            if (!empty($acf_meta['instructions'])) {
+                $def['help'] = (string) $acf_meta['instructions'];
+            }
+            return $def;
+        }
+
         $is_multi = ($type === 'checkbox')
             || (in_array($type, ['post-select', 'taxonomy-select', 'select'], true)
                 && (!empty($acf_meta['multiple']) || $is_observed_array));
@@ -907,6 +1120,7 @@ class Migration_Blocks
         $content_fields = [];
         $style_fields = [];
         $array_fields = array_flip((array) ($meta['array_fields'] ?? []));
+        $nested_repeaters_map = (array) ($meta['nested_repeaters'] ?? []);
 
         // Index known acf_fields by raw `field_...` key as well so raw keys find their metadata
         $acf_by_key = [];
@@ -932,25 +1146,17 @@ class Migration_Blocks
             $name = $parts[1] ?? sanitize_key($old_key);
 
             if (isset($repeaters[$old_key]) || ($acf_meta['type'] ?? '') === 'repeater') {
-                $sub_fields = [];
-                $sub_meta_map = $acf_meta['sub_fields'] ?? [];
-                $sub_keys = !empty($repeaters[$old_key]) ? $repeaters[$old_key] : array_keys($sub_meta_map);
-                foreach ($sub_keys as $sub) {
-                    $sf_meta = $sub_meta_map[$sub] ?? [];
-                    $sf_type = self::map_acf_type_to_dgb((string) ($sf_meta['type'] ?? 'text'), (string) $sub);
-                    $sf_label = !empty($sf_meta['label']) ? (string) $sf_meta['label'] : ucwords(str_replace(['_', '-'], ' ', $sub));
-                    $sub_fields[] = self::build_dgb_control_def(sanitize_key($sub), $sf_label, $sf_type, $sf_meta);
-                }
-                $def = [
-                    'type'            => 'row_repeater',
-                    'name'            => $name,
-                    'label'           => $label,
-                    'attr_name'       => $target_attr,
-                    'repeater_fields' => $sub_fields,
-                ];
-                if (!empty($acf_meta['instructions'])) {
-                    $def['help'] = (string) $acf_meta['instructions'];
-                }
+                $sub_keys = !empty($repeaters[$old_key]) ? $repeaters[$old_key] : array_keys($acf_meta['sub_fields'] ?? []);
+                $def = self::build_dgb_control_def(
+                    $name,
+                    $label,
+                    'row_repeater',
+                    $acf_meta,
+                    true,
+                    $target_attr,
+                    $sub_keys,
+                    $nested_repeaters_map[$old_key] ?? []
+                );
             } else {
                 $acf_type = (string) ($acf_meta['type'] ?? '');
                 $is_obs_array = isset($array_fields[$old_key]) || (!empty($acf_meta['name']) && isset($array_fields[$acf_meta['name']]));
@@ -1061,6 +1267,11 @@ class Migration_Blocks
             $render_str = implode("\n", $render_lines);
         }
 
+        $has_legacy = trim($legacy_template) !== '';
+        $styles_body = $has_legacy
+            ? "  .wp-block-dgb-{$slug} {\n    color: var(--awx-color-text);\n  }"
+            : "  .wp-block-dgb-{$slug} {\n    padding: var(--awx-space-block-padding, 2rem);\n    color: var(--awx-color-text);\n  }";
+
         $controls_str = implode("\n", $controls_xml);
 
         return <<<SFC
@@ -1090,10 +1301,7 @@ class Migration_Blocks
 
 [templates.add styles]
 @layer blocks {
-  .wp-block-dgb-{$slug} {
-    padding: var(--awx-space-block-padding, 2rem);
-    color: var(--awx-color-text);
-  }
+{$styles_body}
 }
 [/templates.add]
 
@@ -1347,6 +1555,80 @@ SFC;
     }
 
     /**
+     * Hydrate a term ID (or partial object / slug) into DGB's `{id, name, slug}` taxonomy-select shape.
+     *
+     * @param mixed $raw
+     * @return array{id:int, name:string, slug:string}|null
+     */
+    private static function hydrate_dgb_term_item($raw, string $taxonomy = ''): ?array
+    {
+        $term = null;
+        $id = 0;
+
+        if (is_array($raw) && isset($raw['id'])) {
+            $id = (int) $raw['id'];
+        } elseif (is_numeric($raw)) {
+            $id = (int) $raw;
+        } elseif (is_string($raw) && $raw !== '' && $taxonomy !== '' && function_exists('get_term_by')) {
+            $found = get_term_by('slug', $raw, $taxonomy);
+            if ($found && !is_wp_error($found)) {
+                $term = $found;
+                $id = (int) $found->term_id;
+            }
+        }
+
+        if ($id <= 0 && !$term) {
+            return null;
+        }
+
+        if (!$term && function_exists('get_term')) {
+            $found = ($taxonomy !== '') ? get_term($id, $taxonomy) : get_term($id);
+            if ($found && !is_wp_error($found) && !empty($found->term_id)) {
+                $term = $found;
+            }
+        }
+
+        if ($term) {
+            return [
+                'id'   => (int) $term->term_id,
+                'name' => html_entity_decode((string) $term->name, ENT_QUOTES, 'UTF-8'),
+                'slug' => (string) $term->slug,
+            ];
+        }
+
+        return [
+            'id'   => $id,
+            'name' => (is_array($raw) && isset($raw['name'])) ? (string) $raw['name'] : "Term #{$id}",
+            'slug' => (is_array($raw) && isset($raw['slug'])) ? (string) $raw['slug'] : '',
+        ];
+    }
+
+    /**
+     * Hydrate an ACF taxonomy value (single ID or array of IDs) into DGB's array of
+     * `{id, name, slug}` objects (matching `taxonomy-select`'s `default: []` schema).
+     *
+     * @param mixed $val
+     * @return array<int, array{id:int, name:string, slug:string}>
+     */
+    private static function hydrate_taxonomy_select_value($val, string $taxonomy = ''): array
+    {
+        if ($val === '' || $val === null || $val === []) {
+            return [];
+        }
+        if (!is_array($val)) {
+            $val = [$val];
+        }
+        $items = [];
+        foreach ($val as $entry) {
+            $hydrated = self::hydrate_dgb_term_item($entry, $taxonomy);
+            if ($hydrated !== null) {
+                $items[] = $hydrated;
+            }
+        }
+        return $items;
+    }
+
+    /**
      * Convert ACF block `data` array into flat DGB attributes using field_map and extra_params.
      *
      * @param array $context Optional context (`acf_block`, `target_slug`, `acf_fields`, `dgb_controls`)
@@ -1401,17 +1683,33 @@ SFC;
                 || ($acf_meta && in_array($acf_meta['type'] ?? '', ['post_object', 'relationship'], true))
                 || (!$dgb_ctrl && !$acf_meta && self::map_acf_type_to_dgb('', (string) $old_key) === 'post-select');
 
-            if ($is_post_select) {
-                $is_multi = is_array($val)
-                    || ($dgb_ctrl && !empty($dgb_ctrl['multiple']))
-                    || ($acf_meta && !empty($acf_meta['multiple']));
-                $hydrated = self::hydrate_post_select_value($val, $is_multi);
+            $is_taxonomy_select = !$is_post_select && (
+                ($dgb_ctrl && ($dgb_ctrl['type'] ?? '') === 'taxonomy-select')
+                || ($acf_meta && ($acf_meta['type'] ?? '') === 'taxonomy')
+            );
+
+            $is_repeater = ($dgb_ctrl && ($dgb_ctrl['type'] ?? '') === 'row_repeater')
+                || ($acf_meta && ($acf_meta['type'] ?? '') === 'repeater');
+
+            if ($is_post_select || $is_taxonomy_select) {
+                if ($is_post_select) {
+                    $is_multi = is_array($val)
+                        || ($dgb_ctrl && !empty($dgb_ctrl['multiple']))
+                        || ($acf_meta && !empty($acf_meta['multiple']));
+                    $hydrated = self::hydrate_post_select_value($val, $is_multi);
+                } else {
+                    $taxonomy = (string) ($dgb_ctrl['taxonomy'] ?? ($acf_meta['taxonomy'] ?? ''));
+                    $hydrated = self::hydrate_taxonomy_select_value($val, $taxonomy);
+                }
                 $attrs[$target] = $hydrated;
                 if (!isset($attrs['_data']) || !is_array($attrs['_data'])) {
                     $attrs['_data'] = [];
                 }
                 $attrs['_data'][$target] = $hydrated;
                 $attrs['_data'][$bare_name] = $hydrated;
+            } elseif ($is_repeater && !is_array($val)) {
+                // An empty ACF repeater stores its row count ("0" / ""); emit [] for DGB row_repeater
+                $attrs[$target] = [];
             } else {
                 $attrs[$target] = $val;
             }
