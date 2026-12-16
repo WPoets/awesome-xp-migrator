@@ -394,8 +394,43 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
 
 add_action('wp_ajax_awx_mig_audit_dgb_blocks', function () {
     verify_ajax();
-    $results = Migration_Blocks::audit_saved_dgb_blocks();
+    $include_fixes = !empty($_POST['include_fixes']);
+    $results = Migration_Blocks::audit_saved_dgb_blocks($include_fixes);
     wp_send_json_success(['blocks' => $results]);
+});
+
+add_action('wp_ajax_awx_mig_apply_dgb_fix', function () {
+    verify_ajax();
+    $post_id = (int) ($_POST['post_id'] ?? 0);
+    if ($post_id <= 0) {
+        wp_send_json_error(['message' => 'Missing DGB block post ID.']);
+    }
+    $custom_sfc = isset($_POST['sfc']) ? (string) wp_unslash($_POST['sfc']) : null;
+    $res = Migration_Blocks::apply_dgb_sfc_fix($post_id, $custom_sfc);
+    if (!$res['ok']) {
+        wp_send_json_error(['message' => $res['message']]);
+    }
+    if (!isset($_POST['purge_cache']) || !empty($_POST['purge_cache'])) {
+        purge_caches(false);
+    }
+    if (!isset($_POST['mark_done']) || !empty($_POST['mark_done'])) {
+        update_state([], 8, 8);
+    }
+    wp_send_json_success($res);
+});
+
+add_action('wp_ajax_awx_mig_restore_dgb_fix', function () {
+    verify_ajax();
+    $post_id = (int) ($_POST['post_id'] ?? 0);
+    if ($post_id <= 0) {
+        wp_send_json_error(['message' => 'Missing DGB block post ID.']);
+    }
+    $res = Migration_Blocks::restore_dgb_sfc_backup($post_id);
+    if (!$res['ok']) {
+        wp_send_json_error(['message' => $res['message']]);
+    }
+    purge_caches(false);
+    wp_send_json_success($res);
 });
 
 add_action('wp_ajax_awx_mig_create_dgb_block', function () {

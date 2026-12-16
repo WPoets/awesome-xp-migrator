@@ -564,13 +564,120 @@ class Migration_Blocks
     }
 
     /**
+     * Built-in Awesome Enterprise / Awesome XP namespaces that are NOT CPT-backed delegated service handlers.
+     */
+    private const BUILTIN_HANDLER_PREFIXES = [
+        'template', 'templates', 'aw2', 'arr', 'str', 'int', 'num', 'float', 'bool',
+        'date', 'cond', 'if', 'c', 'loop', 'while', 'arr_each', 'do', 'env', 'module',
+        'php', 'wp', 'query', 'mysqli', 'css', 'js', 'esc', 'request2', 'clean',
+        'unique', 'cookie', 'global_cache', 'redis', 'mysql', 'curl', 'session_ticket',
+        'gt_blocks', 'gb_blocks', 'awx', 'acf', 'json', 'math', 'file', 'url', 'html',
+        'http', 'mail', 'user', 'post', 'term', 'meta', 'options', 'app',
+    ];
+
+    /**
+     * Determine whether a shortcode handler prefix is a CPT-backed delegated service handler
+     * (e.g. `v3uiblocks`, `gt_block`, `aw_elements`, `awesome_core`, or custom app handlers).
+     */
+    private static function is_delegated_service_handler(string $handler_slug): bool
+    {
+        $slug = strtolower(trim($handler_slug));
+        if ($slug === '' || in_array($slug, self::BUILTIN_HANDLER_PREFIXES, true)) {
+            return false;
+        }
+        if (class_exists('\aw2_library')) {
+            $handlers = &\aw2_library::get_array_ref('handlers');
+            if (is_array($handlers) && isset($handlers[$handler_slug])) {
+                return !empty($handlers[$handler_slug]['post_type']);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Shared helper to rewrite `[<handler>.<mod>.<tpl> ...]` calls whose target template uses
+     * block-level ACF `php.get_field` / `php.the_field`, inlining them so `rewrite_legacy_render_template()`
+     * can map those fields to DGB `content.*` / `style.*` attributes.
+     *
+     * @param string[] $fields Collected field names (appended by reference)
+     */
+    private static function inline_delegated_acf_services(
+        string $body,
+        array &$fields = [],
+        int $depth = 0,
+        array $visited = [],
+        array &$inlined_services = []
+    ): string {
+        if ($depth >= 3) {
+            return $body;
+        }
+        return (string) preg_replace_callback(
+            '/\[([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)\b([^\]]*?)\/?\](?:\s*\[\/\1\.\2\.\3\])?/i',
+            function ($m) use (&$fields, $depth, $visited, &$inlined_services) {
+                $handler   = $m[1];
+                $mod       = $m[2];
+                $tpl       = $m[3];
+                $attrs_str = $m[4] ?? '';
+
+                if (!self::is_delegated_service_handler($handler)) {
+                    return $m[0];
+                }
+
+                $svc_key = "{$handler}.{$mod}.{$tpl}";
+                $ui_src = self::fetch_service_handler_source($svc_key, $depth + 1, $visited);
+                if (!$ui_src['found']) {
+                    return $m[0];
+                }
+                foreach ($ui_src['fields'] as $uf) {
+                    $fields[] = $uf;
+                }
+
+                $acf_calls = self::find_block_acf_calls($ui_src['template_body']);
+                $rewritable = array_intersect($acf_calls, ['php.get_field', 'php.the_field']);
+                if (empty($rewritable)) {
+                    return $m[0];
+                }
+
+                $inlined = $ui_src['template_body'];
+                $inlined = (string) preg_replace('/\[module\.get\s+data\b/i', '[template.get data', $inlined);
+                $inlined = (string) preg_replace('/\bmodule\.data\b/i', 'template.data', $inlined);
+
+                $ui_post_content = (string) ($ui_src['post_content'] ?? '');
+                if ($ui_post_content !== '') {
+                    $inlined = (string) preg_replace_callback(
+                        '/\[templates\.get\s+([a-zA-Z0-9_-]+)([^\]]*?)\/?\]/i',
+                        function ($tm) use ($handler, $mod, $ui_post_content) {
+                            $sub_tpl = $tm[1];
+                            if (self::extract_named_template($ui_post_content, $sub_tpl) === '') {
+                                return $tm[0];
+                            }
+                            return "[{$handler}.{$mod}.{$sub_tpl}{$tm[2]} /]";
+                        },
+                        $inlined
+                    );
+                }
+
+                if (preg_match('/\bdata=[\'"]\{([^\}]+)\}[\'"]/i', $attrs_str, $dm)) {
+                    $data_path = trim($dm[1]);
+                    if ($data_path !== '' && $data_path !== 'template.data') {
+                        $inlined = "[aw2.get {$data_path} o.set=\"template.data\" /]\n" . $inlined;
+                    }
+                }
+
+                $inlined_services[] = $svc_key;
+                return $inlined;
+            },
+            $body
+        );
+    }
+
+    /**
      * Fetch the legacy template body and `template.data.*` fields from an ACF block's
      * `service_handler` (e.g. `gt_block.career.working_at_wpoets`).
      *
-     * When the template delegates to `[v3uiblocks.<mod>.<tpl> ...]` and that UI block
-     * directly calls ACF `[php.get_field ...]` for block fields, the UI block template
-     * is inlined so its `[php.get_field]` calls can be rewritten to DGB `content.*`
-     * attributes during SFC generation.
+     * When the template delegates to CPT-backed services (such as `[v3uiblocks.<mod>.<tpl> ...]`)
+     * that directly call ACF `[php.get_field ...]` / `[php.the_field ...]` for block fields,
+     * those templates are inlined so their ACF calls can be rewritten to DGB `content.*` attributes.
      *
      * @return array{found:bool, template_body:string, fields:string[], post_content?:string}
      */
@@ -610,7 +717,10 @@ class Migration_Blocks
                 $like = '%' . $wpdb->esc_like($handler_slug) . '%';
                 $post = $wpdb->get_row($wpdb->prepare(
                     "SELECT ID, post_content FROM {$wpdb->posts}
-                     WHERE post_name = %s AND post_status = 'publish' AND post_type LIKE %s
+                     WHERE post_name = %s
+                     AND post_status = 'publish'
+                     AND post_type LIKE %s
+                     AND post_type NOT IN ('post', 'page', 'attachment', 'revision', 'aw_gb_blocks', 'nav_menu_item')
                      LIMIT 1",
                     $module_slug,
                     $like
@@ -630,60 +740,30 @@ class Migration_Blocks
 
         $fields = self::extract_template_data_fields($body);
 
-        // Scan any referenced [v3uiblocks.<mod>.<tpl> ...] for fields, and inline the
-        // UI block template when it calls ACF [php.get_field ...] for block attributes
-        // (which would otherwise return empty outside ACF block context in DGB).
-        if ($depth < 3 && preg_match('/\[v3uiblocks\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/i', $body)) {
+        // Expand internal [templates.get <sub_tpl>] calls that exist in the same service post
+        // if that sub-template uses block-level ACF calls, so the delegated inliner handles them uniformly.
+        if ($depth < 3 && stripos($body, '[templates.get') !== false) {
             $body = (string) preg_replace_callback(
-                '/\[v3uiblocks\.([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)\b([^\]]*?)\/?\](?:\s*\[\/v3uiblocks\.\1\.\2\])?/i',
-                function ($m) use (&$fields, $depth, $visited) {
-                    $mod = $m[1];
-                    $tpl = $m[2];
-                    $attrs_str = $m[3] ?? '';
-                    $ui_src = self::fetch_service_handler_source("v3uiblocks.{$mod}.{$tpl}", $depth + 1, $visited);
-                    if (!$ui_src['found']) {
-                        return $m[0];
+                '/\[templates\.get\s+([a-zA-Z0-9_-]+)([^\]]*?)\/?\]/i',
+                function ($tm) use ($handler_slug, $module_slug, $post_content) {
+                    $sub_tpl = $tm[1];
+                    $sub_body = self::extract_named_template($post_content, $sub_tpl);
+                    if ($sub_body === '') {
+                        return $tm[0];
                     }
-                    foreach ($ui_src['fields'] as $uf) {
-                        $fields[] = $uf;
+                    $sub_acf = self::find_block_acf_calls($sub_body);
+                    $sub_delegated = self::scan_delegated_services_for_acf($sub_body);
+                    if (empty($sub_acf) && empty($sub_delegated)) {
+                        return $tm[0];
                     }
-                    if (!self::has_block_acf_get_field($ui_src['template_body'])) {
-                        return $m[0];
-                    }
-
-                    $inlined = $ui_src['template_body'];
-                    // Map module.data / [module.get data...] references inside the inlined UI block
-                    // to template.data / [template.get data...] so the caller's data="{...}" payload works.
-                    $inlined = (string) preg_replace('/\[module\.get\s+data\b/i', '[template.get data', $inlined);
-                    $inlined = (string) preg_replace('/\bmodule\.data\b/i', 'template.data', $inlined);
-
-                    $ui_post_content = (string) ($ui_src['post_content'] ?? '');
-                    if ($ui_post_content !== '') {
-                        $inlined = (string) preg_replace_callback(
-                            '/\[templates\.get\s+([a-zA-Z0-9_-]+)([^\]]*?)\/?\]/i',
-                            function ($tm) use ($mod, $ui_post_content) {
-                                $sub_tpl = $tm[1];
-                                if (self::extract_named_template($ui_post_content, $sub_tpl) === '') {
-                                    return $tm[0];
-                                }
-                                return '[v3uiblocks.' . $mod . '.' . $sub_tpl . $tm[2] . ' /]';
-                            },
-                            $inlined
-                        );
-                    }
-
-                    if (preg_match('/\bdata=[\'"]\{([^\}]+)\}[\'"]/i', $attrs_str, $dm)) {
-                        $data_path = trim($dm[1]);
-                        if ($data_path !== '' && $data_path !== 'template.data') {
-                            $inlined = "[aw2.get {$data_path} o.set=\"template.data\" /]\n" . $inlined;
-                        }
-                    }
-
-                    return $inlined;
+                    return "[{$handler_slug}.{$module_slug}.{$sub_tpl}{$tm[2]} /]";
                 },
                 $body
             );
         }
+
+        $inlined_services = [];
+        $body = self::inline_delegated_acf_services($body, $fields, $depth, $visited, $inlined_services);
 
         return [
             'found'         => true,
@@ -694,23 +774,170 @@ class Migration_Blocks
     }
 
     /**
-     * Determine whether a template body calls ACF `[php.get_field ...]` for block-level
+     * Find all block-context ACF `php.*` calls inside a template body (ignoring ACF Options calls like `p2="option"`).
+     *
+     * @return string[] Unique service names e.g. `['php.get_field', 'php.have_rows']`
+     */
+    private static function find_block_acf_calls(string $body): array
+    {
+        $found = [];
+        if (preg_match_all('/\[(php\.(?:get_field|the_field|get_fields|get_field_object|get_field_objects|have_rows|the_row|get_sub_field|the_sub_field|has_sub_field))\b([^\]]*)\]/i', $body, $matches, PREG_SET_ORDER)) {
+            foreach ($matches as $m) {
+                $fn = strtolower($m[1]);
+                $attrs_str = $m[2] ?? '';
+                if (in_array($fn, ['php.get_field', 'php.the_field', 'php.get_fields', 'php.get_field_object', 'php.get_field_objects', 'php.have_rows'], true)
+                    && preg_match('/\bp2=(?:[\'"]options?[\'"]|options?\b)/i', $attrs_str)) {
+                    continue;
+                }
+                if (in_array($fn, ['php.get_field', 'php.the_field'], true)
+                    && !preg_match('/\bp1=(?:[\'"][a-zA-Z0-9_-]+[\'"]|[a-zA-Z0-9_-]+)/i', $attrs_str)) {
+                    continue;
+                }
+                $found[$fn] = true;
+            }
+        }
+        return array_keys($found);
+    }
+
+    /**
+     * Determine whether a template body calls ACF `[php.get_field ...]` / `[php.the_field ...]` for block-level
      * fields (ignoring site-wide ACF Options lookups like `p2="option"`).
      */
     private static function has_block_acf_get_field(string $body): bool
     {
-        if (!preg_match_all('/\[php\.get_field\b([^\]]*)\]/i', $body, $matches)) {
-            return false;
+        $calls = self::find_block_acf_calls($body);
+        return !empty(array_intersect($calls, ['php.get_field', 'php.the_field']));
+    }
+
+    /**
+     * Recursively scan all delegated service calls (`[<handler>.<mod>.<tpl> ...]`) and internal
+     * `[templates.get ...]` helpers inside a template body for `php.get_field`-like ACF calls.
+     *
+     * @return array<int, array{service:string, path:string, functions:string[], auto_fixable:bool}>
+     */
+    private static function scan_delegated_services_for_acf(
+        string $body,
+        int $depth = 0,
+        array $visited = [],
+        string $parent_path = ''
+    ): array {
+        if ($depth >= 3) {
+            return [];
         }
-        foreach ($matches[1] as $attrs_str) {
-            if (preg_match('/\bp2=(?:[\'"]options?[\'"]|options?\b)/i', $attrs_str)) {
+
+        $hits = [];
+        if (!preg_match_all('/\[([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)\b[^\]]*\]/i', $body, $matches, PREG_SET_ORDER)) {
+            return [];
+        }
+
+        foreach ($matches as $m) {
+            $handler = $m[1];
+            $mod     = $m[2];
+            $tpl     = $m[3];
+            if (!self::is_delegated_service_handler($handler)) {
                 continue;
             }
-            if (preg_match('/\bp1=(?:[\'"][a-zA-Z0-9_-]+[\'"]|[a-zA-Z0-9_-]+)/i', $attrs_str)) {
-                return true;
+            $svc_key = "{$handler}.{$mod}.{$tpl}";
+            $vkey = strtolower($svc_key);
+            if (isset($visited[$vkey])) {
+                continue;
+            }
+            $visited[$vkey] = true;
+
+            // Fetch raw service template without inlining so we accurately report which service calls ACF functions
+            $src = self::fetch_raw_service_template($handler, $mod, $tpl);
+            if (!$src['found']) {
+                continue;
+            }
+            $path = $parent_path !== '' ? "{$parent_path} -> {$svc_key}" : $svc_key;
+            $acf_calls = self::find_block_acf_calls($src['body']);
+            if (!empty($acf_calls)) {
+                $non_auto = array_diff($acf_calls, ['php.get_field', 'php.the_field']);
+                $hits[] = [
+                    'service'      => $svc_key,
+                    'path'         => $path,
+                    'functions'    => $acf_calls,
+                    'auto_fixable' => empty($non_auto),
+                ];
+            }
+
+            // Also inspect internal [templates.get <sub_tpl>] helpers in the same service post
+            if ($src['post_content'] !== '' && preg_match_all('/\[templates\.get\s+([a-zA-Z0-9_-]+)[^\]]*\]/i', $src['body'], $tm)) {
+                foreach ($tm[1] as $sub_tpl) {
+                    $sub_body = self::extract_named_template($src['post_content'], $sub_tpl);
+                    if ($sub_body === '') {
+                        continue;
+                    }
+                    $sub_svc = "{$handler}.{$mod}.{$sub_tpl}";
+                    $sub_acf = self::find_block_acf_calls($sub_body);
+                    if (!empty($sub_acf)) {
+                        $non_auto = array_diff($sub_acf, ['php.get_field', 'php.the_field']);
+                        $hits[] = [
+                            'service'      => $sub_svc,
+                            'path'         => "{$path} -> {$sub_svc}",
+                            'functions'    => $sub_acf,
+                            'auto_fixable' => empty($non_auto),
+                        ];
+                    }
+                    foreach (self::scan_delegated_services_for_acf($sub_body, $depth + 1, $visited, "{$path} -> {$sub_svc}") as $nested_hit) {
+                        $hits[] = $nested_hit;
+                    }
+                }
+            }
+
+            // Recurse into any further delegated services called from this service
+            foreach (self::scan_delegated_services_for_acf($src['body'], $depth + 1, $visited, $path) as $nested_hit) {
+                $hits[] = $nested_hit;
             }
         }
-        return false;
+
+        return $hits;
+    }
+
+    /**
+     * Fetch the raw (un-inlined) template body and full post_content for `<handler>.<module>.<template>`.
+     *
+     * @return array{found:bool, body:string, post_content:string}
+     */
+    private static function fetch_raw_service_template(string $handler_slug, string $module_slug, string $template_name): array
+    {
+        $post_type = '';
+        if (class_exists('\aw2_library')) {
+            $handlers = &\aw2_library::get_array_ref('handlers');
+            if (is_array($handlers) && !empty($handlers[$handler_slug]['post_type'])) {
+                $post_type = (string) $handlers[$handler_slug]['post_type'];
+            }
+        }
+
+        $post = null;
+        if ($post_type !== '') {
+            $post = self::find_post_by_slug_and_type($module_slug, $post_type);
+        }
+        if (!$post) {
+            global $wpdb;
+            if (isset($wpdb)) {
+                $like = '%' . $wpdb->esc_like($handler_slug) . '%';
+                $post = $wpdb->get_row($wpdb->prepare(
+                    "SELECT ID, post_content FROM {$wpdb->posts}
+                     WHERE post_name = %s
+                     AND post_status = 'publish'
+                     AND post_type LIKE %s
+                     AND post_type NOT IN ('post', 'page', 'attachment', 'revision', 'aw_gb_blocks', 'nav_menu_item')
+                     LIMIT 1",
+                    $module_slug,
+                    $like
+                ));
+            }
+        }
+        if (!$post || empty($post->post_content)) {
+            return ['found' => false, 'body' => '', 'post_content' => ''];
+        }
+        $post_content = (string) $post->post_content;
+        $body = self::extract_named_template($post_content, $template_name);
+        if ($body === '') {
+            $body = trim($post_content);
+        }
+        return ['found' => true, 'body' => $body, 'post_content' => $post_content];
     }
 
     /**
@@ -806,7 +1033,7 @@ class Migration_Blocks
                 }
             }
         }
-        if (preg_match_all('/\[php\.get_field\b([^\]]*)\]/i', $body, $pm)) {
+        if (preg_match_all('/\[php\.(?:get_field|the_field)\b([^\]]*)\]/i', $body, $pm)) {
             foreach ($pm[1] as $attrs_str) {
                 if (preg_match('/\bp2=(?:[\'"]options?[\'"]|options?\b)/i', $attrs_str)) {
                     continue;
@@ -933,10 +1160,10 @@ class Migration_Blocks
             PREG_OFFSET_CAPTURE
         );
 
-        // Rewrite [php.get_field p1="fields" set="template.fields" /] -> [template.get content.fields o.set="template.fields" /]
+        // Rewrite [php.get_field / php.the_field p1="fields" set="template.fields" /] -> [template.get content.fields o.set="template.fields" /]
         // (preserving ACF Options lookups like p2="option").
         $rewritten = preg_replace_callback(
-            '/\[php\.get_field\b([^\]]*)\]/i',
+            '/\[php\.(?:get_field|the_field)\b([^\]]*)\]/i',
             function ($m) use ($resolve_attr) {
                 $attrs_str = $m[1];
                 if (preg_match('/\bp2=(?:[\'"]options?[\'"]|options?\b)/i', $attrs_str)) {
@@ -2562,15 +2789,107 @@ SFC;
     }
 
     /**
-     * Audit a generated or saved DGB SFC (`aw_gb_blocks`) for common migration pitfalls
-     * (unconverted ACF `php.get_field`, broken LESS `.{`, invalid `{aw2.get ...}`, unhandled
-     * `post-select` / media fields, or invalid controls JSON).
+     * Extract field_map and ACF-equivalent field metadata from a DGB SFC's `[templates.add controls]` JSON.
      *
-     * @return string[] List of human-readable warning messages (empty if clean)
+     * @return array{field_map:array<string, string>, acf_fields:array<string, array>}
      */
-    public static function audit_dgb_sfc(string $sfc): array
+    private static function extract_acf_like_fields_from_sfc(string $sfc): array
     {
-        $warnings = [];
+        $field_map = [];
+        $acf_fields = [];
+
+        $convert_ctrl = function (array $def) use (&$convert_ctrl): array {
+            $type = strtolower((string) ($def['type'] ?? 'text'));
+            $name = (string) ($def['name'] ?? '');
+            $acf_type = 'text';
+            switch ($type) {
+                case 'image':
+                    $acf_type = 'image';
+                    break;
+                case 'file':
+                    $acf_type = 'file';
+                    break;
+                case 'post-select':
+                    $acf_type = 'post_object';
+                    break;
+                case 'taxonomy-select':
+                    $acf_type = 'taxonomy';
+                    break;
+                case 'row_repeater':
+                    $acf_type = 'repeater';
+                    break;
+                case 'textarea':
+                    $acf_type = 'textarea';
+                    break;
+                case 'toggle':
+                    $acf_type = 'true_false';
+                    break;
+                default:
+                    $acf_type = $type;
+            }
+            $meta = [
+                'name'          => $name,
+                'label'         => (string) ($def['label'] ?? $name),
+                'type'          => $acf_type,
+                'multiple'      => !empty($def['multiple']),
+                'taxonomy'      => (string) ($def['taxonomy'] ?? ''),
+                'post_type'     => !empty($def['post_type']) ? [(string) $def['post_type']] : [],
+                'return_format' => '',
+            ];
+            if ($acf_type === 'repeater' && !empty($def['repeater_fields']) && is_array($def['repeater_fields'])) {
+                $subs = [];
+                foreach ($def['repeater_fields'] as $rf) {
+                    if (is_array($rf) && !empty($rf['name'])) {
+                        $subs[(string) $rf['name']] = $convert_ctrl($rf);
+                    }
+                }
+                $meta['sub_fields'] = $subs;
+            }
+            return $meta;
+        };
+
+        if (preg_match_all('/\[fields\s+new\](.*?)\[\/fields\]/is', $sfc, $fm)) {
+            foreach ($fm[1] as $raw_json) {
+                $def = json_decode(trim($raw_json), true);
+                if (!is_array($def) || empty($def['name'])) {
+                    continue;
+                }
+                $name = (string) $def['name'];
+                $attr = (string) ($def['attr_name'] ?? ('content.' . $name));
+                $field_map[$name] = $attr;
+                $acf_fields[$name] = $convert_ctrl($def);
+            }
+        }
+
+        return [
+            'field_map'  => $field_map,
+            'acf_fields' => $acf_fields,
+        ];
+    }
+
+    /**
+     * Audit a generated or saved DGB SFC (`aw_gb_blocks`) and return structured issues
+     * with specific fix suggestions and auto-fixability flags.
+     *
+     * @return array<int, array{code:string, severity:string, message:string, suggestion:string, auto_fixable:bool}>
+     */
+    public static function audit_dgb_sfc_detailed(string $sfc, string $slug = ''): array
+    {
+        $issues = [];
+        $add_issue = static function (string $code, string $severity, string $message, string $suggestion, bool $auto_fixable) use (&$issues): void {
+            foreach ($issues as $existing) {
+                if ($existing['code'] === $code && $existing['message'] === $message) {
+                    return;
+                }
+            }
+            $issues[] = [
+                'code'         => $code,
+                'severity'     => $severity,
+                'message'      => $message,
+                'suggestion'   => $suggestion,
+                'auto_fixable' => $auto_fixable,
+            ];
+        };
 
         // 1. Validate controls JSON definitions
         $media_names = [];
@@ -2597,7 +2916,13 @@ SFC;
             foreach ($fm[1] as $idx => $raw_json) {
                 $def = json_decode(trim($raw_json), true);
                 if (!is_array($def)) {
-                    $warnings[] = 'Invalid JSON in controls field #' . ($idx + 1) . ' (' . json_last_error_msg() . ').';
+                    $add_issue(
+                        'invalid_controls_json',
+                        'error',
+                        'Invalid JSON in controls field #' . ($idx + 1) . ' (' . json_last_error_msg() . ').',
+                        'Fix the JSON syntax inside `[fields new]...[/fields]` for field #' . ($idx + 1) . '.',
+                        false
+                    );
                     continue;
                 }
                 $collect_media_ctrl($def);
@@ -2606,39 +2931,82 @@ SFC;
 
         $render = self::extract_named_template($sfc, 'render');
         if ($render === '') {
-            return $warnings;
+            return $issues;
         }
         $render_clean = (string) preg_replace('/\/\/\*.*?\*\//s', '', $render);
 
-        // 2. Unconverted ACF block [php.get_field]
-        if (self::has_block_acf_get_field($render_clean)) {
-            $warnings[] = 'Contains unconverted [php.get_field] (ACF block context is unavailable in DGB).';
+        // 2. Unconverted ACF block-context calls ([php.get_field], [php.the_field], [php.get_fields], [php.have_rows], etc.)
+        $direct_acf = self::find_block_acf_calls($render_clean);
+        if (!empty($direct_acf)) {
+            $rewritable_only = empty(array_diff($direct_acf, ['php.get_field', 'php.the_field']));
+            $fn_list = implode(', ', array_map(static fn($f) => "[{$f}]", $direct_acf));
+            $add_issue(
+                $rewritable_only ? 'php_get_field' : 'acf_block_context_calls',
+                'error',
+                "Contains unconverted ACF block call(s): {$fn_list} (ACF block context is unavailable in DGB).",
+                $rewritable_only
+                    ? 'Rewrite `[php.get_field p1="<field>" ...]` / `[php.the_field ...]` to `[template.get content.<field> ...]` using the block controls mapping.'
+                    : 'Replace ACF loop/object helpers (`php.have_rows`, `php.get_sub_field`, `php.get_fields`) with `[template.get content.<field> o.set=...]` + `[loop.@item ...]`.',
+                $rewritable_only
+            );
         }
 
-        // 3. [v3uiblocks.*] delegation that still uses block-level [php.get_field]
-        if (preg_match_all('/\[v3uiblocks\.([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)/i', $render_clean, $vm, PREG_SET_ORDER)) {
-            foreach ($vm as $call) {
-                $ui_src = self::fetch_service_handler_source("v3uiblocks.{$call[1]}.{$call[2]}");
-                if ($ui_src['found'] && self::has_block_acf_get_field($ui_src['template_body'])) {
-                    $warnings[] = "Delegates to [v3uiblocks.{$call[1]}.{$call[2]}] which still calls [php.get_field] (re-scan & re-generate SFC).";
-                }
-            }
+        // 3. Delegated service calls ([v3uiblocks.*], [aw_elements.*], [gt_block.*], custom handlers, or nested helpers)
+        //    that call php.get_field-like ACF functions at runtime.
+        foreach (self::scan_delegated_services_for_acf($render_clean) as $hit) {
+            $fn_list = implode(', ', array_map(static fn($f) => "[{$f}]", $hit['functions']));
+            $add_issue(
+                'delegated_service_acf_call',
+                'error',
+                "Service `[{$hit['service']}]` ({$hit['path']}) calls {$fn_list} which returns empty inside DGB blocks.",
+                $hit['auto_fixable']
+                    ? "Inline `{$hit['service']}` into `[templates.add render]` and rewrite its {$fn_list} calls to `content.*`."
+                    : "Inline `{$hit['service']}` (or pass its needed fields in `data=\"{template.data}\"`) and replace {$fn_list} with DGB `content.*` attributes.",
+                $hit['auto_fixable']
+            );
         }
 
         // 4. Broken LESS `.{` in [css.style]
         if (preg_match('/\[css\.style\b[^\]]*\].*?(?:^|[\s;\}])\.\{/is', $render_clean)) {
-            $warnings[] = 'Invalid `.{` selector inside [css.style] (will throw Less_Exception_Chunk fatal error).';
+            $has_uc = (bool) preg_match('/\b(?:o\.)?set\s*=\s*[\'"]template\.unique_class[\'"]/i', $render_clean);
+            $add_issue(
+                'broken_css_style_selector',
+                'error',
+                'Invalid `.{` selector inside [css.style] (throws Less_Exception_Chunk fatal error).',
+                $has_uc
+                    ? 'Restore `.[template.unique_class /]{` inside `[css.style]` and `[template.unique_class /]` on the target section class.'
+                    : 'Replace `.{` inside `[css.style]` with a valid selector (`.awx-legacy-scope{`).',
+                true
+            );
         }
 
         // 5. Invalid `[aw2.get aw2.get ...]` or single-brace `{aw2.get ...}`
         if (stripos($render_clean, '[aw2.get aw2.get') !== false) {
-            $warnings[] = 'Malformed `[aw2.get aw2.get ...]` tag detected.';
+            $add_issue(
+                'double_aw2_get',
+                'error',
+                'Malformed `[aw2.get aw2.get ...]` tag detected.',
+                'Collapse duplicate `aw2.get` to `[aw2.get <path> ...]`.',
+                true
+            );
         }
         if (preg_match('/(?<!\{)\{aw2\.get\s+[^\}]+\}(?!\})/i', $render_clean)) {
-            $warnings[] = 'Single-brace `{aw2.get ...}` attribute lookup detected (should be `{path}` or `{{aw2.get ...}}`).';
+            $add_issue(
+                'single_brace_aw2_get',
+                'error',
+                'Single-brace `{aw2.get ...}` attribute lookup detected.',
+                'Replace single-brace `{aw2.get <path>}` with `{<path>}` (or `{{aw2.get ...}}`).',
+                true
+            );
         }
 
         // 6. Unconverted WP_Post / aw2 properties inside non-query loops
+        $query_vars = [];
+        if (preg_match_all('/\[(?:query\.(?:posts_builder|get_posts|get_post_terms)|mysqli\.[^\s\]]+)\b[^\]]*\b(?:o\.)?set=[\'"]([^\'"]+)[\'"]/i', $render_clean, $qm)) {
+            foreach ($qm[1] as $qv) {
+                $query_vars[] = $qv;
+            }
+        }
         if (preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is', $render_clean, $lm, PREG_SET_ORDER)) {
             foreach ($lm as $loop) {
                 $iter = $loop[1];
@@ -2647,35 +3015,378 @@ SFC;
                 if (preg_match('/\.posts\b/', $src)) {
                     continue;
                 }
-                if (preg_match('/@' . preg_quote($iter, '/') . '\.item\.(featured_image_url|featured_image_id|thumbnail_id|post_thumbnail_id|post_title|post_content|post_excerpt|post_name|post_date|ID|meta\.)/', $body, $pm)) {
-                    $warnings[] = "Loop `loop.@{$iter}` accesses `{$pm[0]}` which is unavailable on DGB post-select {id, title, url} items.";
+                $is_qv = false;
+                foreach ($query_vars as $qv) {
+                    if ($src === $qv || strpos($src, $qv . '.') === 0) {
+                        $is_qv = true;
+                        break;
+                    }
+                }
+                if ($is_qv) {
+                    continue;
+                }
+                if (preg_match('/@' . preg_quote($iter, '/') . '\.item\.(featured_image_url|featured_image_id|thumbnail_id|post_thumbnail_id|featured_image\.url|featured_image\.id|post_title|post_content|post_excerpt|post_name|post_date|permalink|ID|term_id|meta\.)/', $body, $pm)) {
+                    $prop = $pm[1];
+                    $hint = "Rewrite `{$pm[0]}` for DGB `{id, title, url}` items";
+                    if ($prop === 'featured_image_url' || $prop === 'featured_image.url') {
+                        $hint = "Rewrite `{$pm[0]}` to `[php.get_the_post_thumbnail_url p1=\"{@{$iter}.item.id}\" p2=\"full\" /]`.";
+                    } elseif (in_array($prop, ['featured_image_id', 'thumbnail_id', 'post_thumbnail_id', 'featured_image.id'], true)) {
+                        $hint = "Inject `[php.get_post_thumbnail_id p1=\"{@{$iter}.item.id}\" o.set=\"do.@featured_image_id\" /]`.";
+                    } elseif ($prop === 'term_id') {
+                        $hint = "Replace `@{$iter}.item.term_id` with `@{$iter}.item.id`.";
+                    }
+                    $add_issue(
+                        'post_select_legacy_prop',
+                        'error',
+                        "Loop `loop.@{$iter}` accesses `{$pm[0]}` which is unavailable on DGB post-select/taxonomy-select items.",
+                        $hint,
+                        true
+                    );
                 }
             }
         }
 
-        // 7. Bare media objects passed to image_url= / media_url= or [arr.create set="template.data"]
+        // 7. Bare media objects passed to image_url=/media_url=, wp_get_attachment_*, src=, or [arr.create set="template.data"]
         if (!empty($media_names)) {
-            if (preg_match('/\b(?:image_url|media_url)=[\'"]\{\{?(?:aw2\.get\s+)?[^\}]*?\.(' . implode('|', array_map(fn($n) => preg_quote($n, '/'), array_keys($media_names))) . ')\s*\}\}?[\'"]/i', $render_clean, $im)) {
-                $warnings[] = "Media field `{$im[1]}` passed to image_url=/media_url= without `.url` (may pass array instead of URL string).";
+            $media_alt = implode('|', array_map(fn($n) => preg_quote($n, '/'), array_keys($media_names)));
+            if (preg_match('/\b(?:image_url|media_url)=[\'"]\{\{?(?:aw2\.get\s+)?[^\}]*?\.(' . $media_alt . ')\s*\}\}?[\'"]/i', $render_clean, $im)) {
+                $add_issue(
+                    'bare_media_url',
+                    'error',
+                    "Media field `{$im[1]}` passed to image_url=/media_url= without `.url` (passes array instead of URL string).",
+                    "Append `.url` to `{$im[1]}` inside `image_url=` / `media_url=`.",
+                    true
+                );
+            }
+            if (preg_match('/\[php\.wp_get_attachment_[a-z0-9_]+\b[^\]]*?\bp1=[\'"]\{\{?(?:aw2\.get\s+)?[^\}]*?\.(' . $media_alt . ')\s*\}\}?[\'"]/i', $render_clean, $wm)) {
+                $add_issue(
+                    'bare_media_attachment_id',
+                    'error',
+                    "Media field `{$wm[1]}` passed to wp_get_attachment_* without `.id`.",
+                    "Append `.id` to `{$wm[1]}` inside `p1=\"{...}\"`.",
+                    true
+                );
+            }
+            if (preg_match('/\bsrc=[\'"]\[aw2\.get\s+@[a-zA-Z0-9_-]+\.item\.(' . $media_alt . ')\s*\/?\][\'"]/i', $render_clean, $sm)) {
+                $add_issue(
+                    'bare_media_src',
+                    'warning',
+                    "Media field `{$sm[1]}` in `src=` outputs raw `{id, url, alt}` array without `.url`.",
+                    "Use `@iter.item.{$sm[1]}.url` inside `src=\"...\"`.",
+                    true
+                );
             }
         }
-        if (!empty($media_attrs) && preg_match('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"]template\.data[\'"][^\]]*\](.*?)\[\/arr\.create\]/is', $render_clean, $am)) {
+        if (!empty($media_attrs)) {
+            if (preg_match('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"]template\.data[\'"][^\]]*\](.*?)\[\/arr\.create\]/is', $render_clean, $am)) {
+                foreach (array_keys($media_attrs) as $ma) {
+                    if (preg_match('/\[template\.get\s+' . preg_quote($ma, '/') . '\s*\/?\]/i', $am[1])) {
+                        $add_issue(
+                            'bare_media_in_arr_create',
+                            'error',
+                            "Media attribute `{$ma}` inside [arr.create set=\"template.data\"] lacks `.url` or `.id`.",
+                            "Unwrap `{$ma}.url` (or `{$ma}.id` if UI block expects attachment ID) inside `[arr.create set=\"template.data\"]`.",
+                            true
+                        );
+                    }
+                }
+            }
             foreach (array_keys($media_attrs) as $ma) {
-                if (preg_match('/\[template\.get\s+' . preg_quote($ma, '/') . '\s*\/?\]/i', $am[1])) {
-                    $warnings[] = "Media attribute `{$ma}` inside [arr.create set=\"template.data\"] lacks `.url` or `.id`.";
+                if (preg_match('/\bsrc=[\'"]\[template\.get\s+' . preg_quote($ma, '/') . '\s*\/?\][\'"]/i', $render_clean)) {
+                    $add_issue(
+                        'bare_media_src',
+                        'warning',
+                        "Media attribute `{$ma}` in `src=` lacks `.url`.",
+                        "Use `[template.get {$ma}.url /]` inside `src=\"...\"`.",
+                        true
+                    );
                 }
             }
         }
 
-        return array_values(array_unique($warnings));
+        // 8. Unconverted [php.attachment_url_to_postid p1="{...}"]
+        if (preg_match('/\[php\.attachment_url_to_postid\s+p1=[\'"]\{([^\}]+?)\}[\'"]\s+(?:o\.)?set=/i', $render_clean)) {
+            $add_issue(
+                'legacy_attachment_url_to_postid',
+                'warning',
+                'Legacy `[php.attachment_url_to_postid]` call on DGB media object.',
+                'Rewrite to `[aw2.get <path>.id o.set="..." /]` since DGB media objects already store `id`.',
+                true
+            );
+        }
+
+        return $issues;
     }
 
     /**
-     * Audit all published `aw_gb_blocks` SFC posts and return those with warnings (or summary).
+     * Audit a generated or saved DGB SFC (`aw_gb_blocks`) for common migration pitfalls.
      *
-     * @return array<int, array{post_id:int, slug:string, title:string, warnings:string[]}>
+     * @return string[] List of human-readable warning messages (empty if clean)
      */
-    public static function audit_saved_dgb_blocks(): array
+    public static function audit_dgb_sfc(string $sfc): array
+    {
+        return array_map(
+            static fn(array $issue): string => $issue['message'],
+            self::audit_dgb_sfc_detailed($sfc)
+        );
+    }
+
+    /**
+     * Automatically fix detected migration issues inside a DGB SFC's `[templates.add render]` section
+     * without altering `[templates.add register]`, `[templates.add controls]`, or `[templates.add styles]`.
+     *
+     * @return array{fixed_sfc:string, changed:bool, applied_fixes:string[], remaining_issues:array}
+     */
+    public static function fix_dgb_sfc(string $sfc, string $slug = ''): array
+    {
+        $issues_before = self::audit_dgb_sfc_detailed($sfc, $slug);
+        if (empty($issues_before)) {
+            return [
+                'fixed_sfc'        => $sfc,
+                'changed'          => false,
+                'applied_fixes'    => [],
+                'remaining_issues' => [],
+            ];
+        }
+
+        if (!preg_match('/(\[templates\.add\s+[\'"]?render[\'"]?\s*\])(.*?)(\[\/templates\.add\])/is', $sfc, $rm)) {
+            return [
+                'fixed_sfc'        => $sfc,
+                'changed'          => false,
+                'applied_fixes'    => [],
+                'remaining_issues' => $issues_before,
+            ];
+        }
+
+        $render = trim($rm[2]);
+        $extracted = self::extract_acf_like_fields_from_sfc($sfc);
+        $field_map = $extracted['field_map'];
+        $acf_fields = $extracted['acf_fields'];
+
+        if ($slug !== '') {
+            $pro_fields = self::fetch_acf_pro_fields_for_block('acf/' . $slug);
+            foreach ($pro_fields as $fn => $fm) {
+                if (isset($acf_fields[$fn])) {
+                    if (!empty($fm['return_format'])) {
+                        $acf_fields[$fn]['return_format'] = $fm['return_format'];
+                    }
+                    if (!empty($fm['sub_fields']) && !empty($acf_fields[$fn]['sub_fields'])) {
+                        foreach ($fm['sub_fields'] as $sfn => $sfm) {
+                            if (isset($acf_fields[$fn]['sub_fields'][$sfn]) && !empty($sfm['return_format'])) {
+                                $acf_fields[$fn]['sub_fields'][$sfn]['return_format'] = $sfm['return_format'];
+                            }
+                        }
+                    }
+                } else {
+                    $acf_fields[$fn] = $fm;
+                }
+            }
+        }
+
+        $applied = [];
+
+        // Preserve outer `[template.get wp.wrapper_attributes /]` tag if present so we don't double-wrap
+        $outer_open = '';
+        $outer_close = '';
+        $inner = $render;
+        if (preg_match('/^\s*(<([a-z0-9]+)\b[^>]*\[template\.get\s+wp\.wrapper_attributes\s*\/?\][^>]*>)\s*(.*?)\s*(<\/\2>)\s*$/is', $render, $owm)) {
+            $outer_open = $owm[1];
+            $outer_close = $owm[4];
+            $inner = $owm[3];
+        }
+
+        // Inline any delegated CPT-backed service calls (e.g. [v3uiblocks.*], [aw_elements.*], etc.)
+        // that use block-level [php.get_field] / [php.the_field]
+        $tmp_fields = [];
+        $inlined_services = [];
+        $inner = self::inline_delegated_acf_services($inner, $tmp_fields, 0, [], $inlined_services);
+        foreach ($inlined_services as $isvc) {
+            $applied[] = "Inlined `{$isvc}`";
+        }
+
+        // Fix broken `.{` inside [css.style]
+        if (preg_match('/\[css\.style\b[^\]]*\].*?(?:^|[\s;\}])\.\{/is', $inner)) {
+            $has_uc = (bool) preg_match('/\b(?:o\.)?set\s*=\s*[\'"]template\.unique_class[\'"]/i', $inner);
+            $replacement_sel = $has_uc ? '.[template.unique_class /]{' : '.awx-legacy-scope{';
+            $inner = (string) preg_replace_callback(
+                '/(\[css\.style\b[^\]]*\])(.*?)(\[\/css\.style\])/is',
+                static function ($cm) use ($replacement_sel) {
+                    $css_body = preg_replace('/(^|[\s;\}])\.\{/m', '$1' . $replacement_sel, $cm[2]);
+                    return $cm[1] . $css_body . $cm[3];
+                },
+                $inner
+            );
+            if ($has_uc && strpos($inner, '[template.unique_class') !== false) {
+                $inner = (string) preg_replace('/(\bclass=[\'"])\s+([^\'"]+[\'"])/i', '$1[template.unique_class /] $2', $inner);
+            }
+            $applied[] = $has_uc ? 'Restored `.[template.unique_class /]{` inside `[css.style]`' : 'Replaced `.{` inside `[css.style]` with `.awx-legacy-scope{`';
+        }
+
+        // Fix duplicate `[aw2.get aw2.get ...]`
+        if (stripos($inner, '[aw2.get aw2.get') !== false) {
+            $inner = (string) preg_replace('/\[aw2\.get\s+aw2\.get\s+/i', '[aw2.get ', $inner);
+            $applied[] = 'Collapsed duplicate `[aw2.get aw2.get ...]`';
+        }
+
+        // Run standard legacy render rewriter on the inner body
+        $rewritten_full = self::rewrite_legacy_render_template($inner, $field_map, $acf_fields);
+        if ($outer_open !== '' && $outer_close !== '') {
+            if (preg_match('/^\s*<div\s+\[template\.get\s+wp\.wrapper_attributes\s*\/?\]>\s*(.*?)\s*<\/div>\s*$/is', $rewritten_full, $im)) {
+                $new_render = $outer_open . "\n" . $im[1] . "\n" . $outer_close;
+            } else {
+                $new_render = $rewritten_full;
+            }
+        } else {
+            $new_render = $rewritten_full;
+        }
+
+        $fixed_sfc = (string) preg_replace_callback(
+            '/(\[templates\.add\s+[\'"]?render[\'"]?\s*\])(.*?)(\[\/templates\.add\])/is',
+            static fn($m) => $m[1] . "\n" . $new_render . "\n" . $m[3],
+            $sfc,
+            1
+        );
+
+        $changed = ($fixed_sfc !== $sfc);
+        $remaining = self::audit_dgb_sfc_detailed($fixed_sfc, $slug);
+        if ($changed) {
+            foreach ($issues_before as $ib) {
+                $still_present = false;
+                foreach ($remaining as $ri) {
+                    if ($ri['code'] === $ib['code'] && $ri['message'] === $ib['message']) {
+                        $still_present = true;
+                        break;
+                    }
+                }
+                if (!$still_present) {
+                    $applied[] = 'Fixed: ' . $ib['message'];
+                }
+            }
+        }
+
+        return [
+            'fixed_sfc'        => $fixed_sfc,
+            'changed'          => $changed,
+            'applied_fixes'    => array_values(array_unique($applied)),
+            'remaining_issues' => $remaining,
+        ];
+    }
+
+    /**
+     * Save a WordPress revision + `_awx_pre_fix_sfc_backup` snapshot and apply a fixed SFC
+     * to an `aw_gb_blocks` post, then recompile its DGB assets.
+     *
+     * @return array{ok:bool, post_id:int, slug:string, has_backup:bool, remaining_issues:array, message:string}
+     */
+    public static function apply_dgb_sfc_fix(int $post_id, ?string $custom_sfc = null): array
+    {
+        $post = function_exists('get_post') ? get_post($post_id) : null;
+        if (!$post || ($post->post_type ?? '') !== 'aw_gb_blocks') {
+            return ['ok' => false, 'post_id' => $post_id, 'slug' => '', 'has_backup' => false, 'remaining_issues' => [], 'message' => "DGB block Post #{$post_id} not found."];
+        }
+
+        $slug = (string) ($post->post_name ?? '');
+        $current_sfc = (string) ($post->post_content ?? '');
+        if ($custom_sfc !== null && trim($custom_sfc) !== '') {
+            $new_sfc = $custom_sfc;
+        } else {
+            $res_fix = self::fix_dgb_sfc($current_sfc, $slug);
+            $new_sfc = $res_fix['fixed_sfc'];
+        }
+
+        if ($new_sfc === $current_sfc) {
+            return [
+                'ok'               => true,
+                'post_id'          => $post_id,
+                'slug'             => $slug,
+                'has_backup'       => get_post_meta($post_id, '_awx_pre_fix_sfc_backup', true) !== '',
+                'remaining_issues' => self::audit_dgb_sfc_detailed($current_sfc, $slug),
+                'message'          => "No changes needed for `dgb/{$slug}` (Post #{$post_id}).",
+            ];
+        }
+
+        // Save WordPress post revision + dedicated pre-fix backup meta
+        if (function_exists('wp_save_post_revision')) {
+            wp_save_post_revision($post_id);
+        }
+        update_post_meta($post_id, '_awx_pre_fix_sfc_backup', wp_slash($current_sfc));
+
+        $slashed = function_exists('wp_slash') ? wp_slash($new_sfc) : $new_sfc;
+        $upd = wp_update_post([
+            'ID'           => $post_id,
+            'post_content' => $slashed,
+        ], true);
+
+        if (is_wp_error($upd)) {
+            return ['ok' => false, 'post_id' => $post_id, 'slug' => $slug, 'has_backup' => true, 'remaining_issues' => [], 'message' => $upd->get_error_message()];
+        }
+
+        unset(self::$dgb_controls_cache[$slug]);
+        if (function_exists('\DynamicGutenbergBlocks\dgb')) {
+            $dgb = \DynamicGutenbergBlocks\dgb();
+            $dgb->invalidate_registry();
+            $dgb->recompile_single_block_assets($slug);
+        }
+
+        $remaining = self::audit_dgb_sfc_detailed($new_sfc, $slug);
+        return [
+            'ok'               => true,
+            'post_id'          => $post_id,
+            'slug'             => $slug,
+            'has_backup'       => true,
+            'remaining_issues' => $remaining,
+            'message'          => "Applied fix to `dgb/{$slug}` (Post #{$post_id}; revision & backup saved).",
+        ];
+    }
+
+    /**
+     * Restore an `aw_gb_blocks` post from its `_awx_pre_fix_sfc_backup` snapshot.
+     *
+     * @return array{ok:bool, post_id:int, slug:string, message:string}
+     */
+    public static function restore_dgb_sfc_backup(int $post_id): array
+    {
+        $post = function_exists('get_post') ? get_post($post_id) : null;
+        if (!$post || ($post->post_type ?? '') !== 'aw_gb_blocks') {
+            return ['ok' => false, 'post_id' => $post_id, 'slug' => '', 'message' => "DGB block Post #{$post_id} not found."];
+        }
+        $slug = (string) ($post->post_name ?? '');
+        $backup = get_post_meta($post_id, '_awx_pre_fix_sfc_backup', true);
+        if ($backup === '') {
+            return ['ok' => false, 'post_id' => $post_id, 'slug' => $slug, 'message' => "No pre-fix SFC backup found for `dgb/{$slug}` (Post #{$post_id})."];
+        }
+
+        $slashed = function_exists('wp_slash') ? wp_slash((string) $backup) : (string) $backup;
+        $upd = wp_update_post([
+            'ID'           => $post_id,
+            'post_content' => $slashed,
+        ], true);
+        if (is_wp_error($upd)) {
+            return ['ok' => false, 'post_id' => $post_id, 'slug' => $slug, 'message' => $upd->get_error_message()];
+        }
+
+        delete_post_meta($post_id, '_awx_pre_fix_sfc_backup');
+        unset(self::$dgb_controls_cache[$slug]);
+        if (function_exists('\DynamicGutenbergBlocks\dgb')) {
+            $dgb = \DynamicGutenbergBlocks\dgb();
+            $dgb->invalidate_registry();
+            $dgb->recompile_single_block_assets($slug);
+        }
+
+        return [
+            'ok'      => true,
+            'post_id' => $post_id,
+            'slug'    => $slug,
+            'message' => "Restored `dgb/{$slug}` (Post #{$post_id}) from pre-fix backup.",
+        ];
+    }
+
+    /**
+     * Audit all published `aw_gb_blocks` SFC posts and return issues, suggestions, and optional fix previews.
+     *
+     * @return array<int, array>
+     */
+    public static function audit_saved_dgb_blocks(bool $include_fix_preview = false): array
     {
         if (!function_exists('get_posts')) {
             return [];
@@ -2691,14 +3402,27 @@ SFC;
         }
         $results = [];
         foreach ($posts as $p) {
+            $post_id = (int) ($p->ID ?? 0);
             $slug = (string) ($p->post_name ?? '');
             $sfc  = (string) ($p->post_content ?? '');
-            $results[] = [
-                'post_id'  => (int) ($p->ID ?? 0),
+            $detailed = self::audit_dgb_sfc_detailed($sfc, $slug);
+            $entry = [
+                'post_id'  => $post_id,
                 'slug'     => $slug,
                 'title'    => (string) ($p->post_title ?? $slug),
-                'warnings' => self::audit_dgb_sfc($sfc),
+                'warnings' => array_map(static fn(array $i): string => $i['message'], $detailed),
+                'issues'   => $detailed,
+                'has_backup' => function_exists('get_post_meta') && get_post_meta($post_id, '_awx_pre_fix_sfc_backup', true) !== '',
+                'edit_url'   => function_exists('get_edit_post_link') ? (string) get_edit_post_link($post_id, 'raw') : '',
             ];
+            if ($include_fix_preview) {
+                $fix = self::fix_dgb_sfc($sfc, $slug);
+                $entry['current_sfc']   = $sfc;
+                $entry['proposed_sfc']  = $fix['fixed_sfc'];
+                $entry['can_auto_fix']  = $fix['changed'];
+                $entry['applied_fixes'] = $fix['applied_fixes'];
+            }
+            $results[] = $entry;
         }
         return $results;
     }

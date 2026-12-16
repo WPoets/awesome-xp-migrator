@@ -29,6 +29,7 @@ class Migration_Admin
             5 => ['title' => 'Create New dgb/ Blocks',           'desc' => 'Scaffold & publish aw_gb_blocks SFC posts'],
             6 => ['title' => 'Identify Pages with acf/ Blocks',  'desc' => 'Scan pages, posts, and patterns using acf/ blocks'],
             7 => ['title' => 'Replace acf/ with dgb/ Blocks',    'desc' => 'Dry-run diff, migrate content, or rollback'],
+            8 => ['title' => 'Site-Wide Block Auditor & Fixer',  'desc' => 'Audit all dgb/ blocks, view suggestions & apply fixes safely'],
         ];
     }
 
@@ -250,6 +251,28 @@ class Migration_Admin
                                 <button type="button" class="button button-primary" id="awx-remigrate-backups">Re-Migrate from ACF Backup → DGB</button>
                             </p>
                             <div id="awx-step7-backups-list"><p class="description">Loading backed-up pages...</p></div>
+                            <div style="margin-top:14px; padding-top:12px; border-top:1px solid #dcdcde; display:flex; justify-content:flex-end;">
+                                <button type="button" class="button button-primary" id="awx-goto-step-8">Continue to Step 8: Site-Wide Block Auditor →</button>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- STEP 8: Site-Wide Block Auditor & Fixer -->
+                    <section class="awx-mig-panel" data-step="8" style="display:none;">
+                        <h2>8. Site-Wide <code>dgb/</code> Block Auditor &amp; Fixer</h2>
+                        <div class="awx-card" id="awx-step8-auditor-card">
+                            <p>Scan all published <code>aw_gb_blocks</code> posts across the site in one click, inspect detected issues and fix suggestions, and apply fixes safely (each fix creates a WordPress revision and saves a pre-fix snapshot in <code>_awx_pre_fix_sfc_backup</code>).</p>
+                            <p style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+                                <button type="button" class="button button-primary" id="awx-run-step8-audit">Run Site-Wide Block Audit</button>
+                                <button type="button" class="button" id="awx-apply-all-fixes" disabled>Apply All Auto-Fixable Issues</button>
+                                <label style="margin-left:8px;"><input type="checkbox" id="awx-step8-only-issues" checked> Show only blocks with issues or backups</label>
+                                <span id="awx-step8-progress" style="display:none; align-items:center; gap:6px; margin-left:8px;">
+                                    <span class="spinner is-active" style="float:none; margin:0;"></span>
+                                    <span id="awx-step8-progress-text" class="description"></span>
+                                </span>
+                            </p>
+                            <div id="awx-step8-summary"></div>
+                            <div id="awx-step8-results"></div>
                         </div>
                     </section>
                 </main>
@@ -952,6 +975,183 @@ class Migration_Admin
                         $('#awx-scan-pages').trigger('click');
                     }
                 });
+            });
+
+            // Step 8: Site-Wide Block Auditor & Fixer
+            let auditedBlocks = [];
+
+            $('#awx-goto-step-8').on('click', function(){
+                goToStep(8);
+                if (!auditedBlocks.length) {
+                    $('#awx-run-step8-audit').trigger('click');
+                }
+            });
+
+            function renderStep8Results() {
+                const onlyIssues = $('#awx-step8-only-issues').is(':checked');
+                const $summary = $('#awx-step8-summary').empty();
+                const $results = $('#awx-step8-results').empty();
+
+                if (!auditedBlocks.length) {
+                    $summary.html('<p class="description">No published <code>aw_gb_blocks</code> found.</p>');
+                    $('#awx-apply-all-fixes').prop('disabled', true);
+                    return;
+                }
+
+                const issueCount = auditedBlocks.filter(b => (b.issues || []).length > 0).length;
+                const fixableCount = auditedBlocks.filter(b => b.can_auto_fix).length;
+                const cleanCount = auditedBlocks.length - issueCount;
+
+                $('#awx-apply-all-fixes').prop('disabled', fixableCount === 0);
+
+                $summary.html(
+                    '<p><strong>Scanned ' + auditedBlocks.length + ' block(s):</strong> ' +
+                    '<span class="awx-status-ok">✓ ' + cleanCount + ' clean</span>, ' +
+                    '<span class="' + (issueCount ? 'awx-status-warn' : 'awx-status-ok') + '">' + issueCount + ' with issue(s)</span>' +
+                    (fixableCount ? ' (' + fixableCount + ' auto-fixable)' : '') +
+                    '.</p>'
+                );
+
+                const visible = onlyIssues
+                    ? auditedBlocks.filter(b => (b.issues || []).length > 0 || b.has_backup)
+                    : auditedBlocks;
+
+                if (!visible.length) {
+                    $results.html('<p class="awx-status-ok">✓ All ' + auditedBlocks.length + ' block(s) passed the audit with 0 issues.</p>');
+                    return;
+                }
+
+                for (const b of visible) {
+                    const issues = Array.isArray(b.issues) ? b.issues : [];
+                    const $card = $('<div class="awx-card awx-step8-block-card"></div>').attr('data-post-id', b.post_id);
+                    const badge = issues.length
+                        ? '<span class="awx-status-warn">⚠ ' + issues.length + ' issue(s)</span>'
+                        : '<span class="awx-status-ok">✓ Clean</span>';
+                    const backupBadge = b.has_backup ? ' <span class="description">(Backup saved)</span>' : '';
+                    const editLink = b.edit_url ? ' <a href="' + escHtml(b.edit_url) + '" target="_blank" class="button button-small">Edit Block</a>' : '';
+                    const restoreBtn = b.has_backup ? ' <button type="button" class="button button-small awx-step8-restore-btn" data-id="' + b.post_id + '">Restore Backup</button>' : '';
+
+                    const $hdr = $('<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;"></div>');
+                    $hdr.append('<div><strong><code>dgb/' + escHtml(b.slug) + '</code></strong> — ' + escHtml(b.title || '') + ' (#' + b.post_id + ') ' + badge + backupBadge + '</div>');
+                    $hdr.append('<div style="display:flex; gap:6px; align-items:center;"><span class="awx-step8-card-status"></span>' + editLink + restoreBtn + '</div>');
+                    $card.append($hdr);
+
+                    if (issues.length) {
+                        const $ul = $('<ul style="margin:8px 0 10px 18px;"></ul>');
+                        for (const iss of issues) {
+                            const $li = $('<li style="margin-bottom:6px;"></li>');
+                            $li.append('<div class="' + (iss.severity === 'error' ? 'awx-status-warn' : '') + '"><strong>' + escHtml(iss.message) + '</strong></div>');
+                            $li.append('<div class="description">Suggestion: ' + escHtml(iss.suggestion) + '</div>');
+                            $ul.append($li);
+                        }
+                        $card.append($ul);
+                    }
+
+                    if (b.applied_fixes && b.applied_fixes.length) {
+                        const $fixes = $('<p class="description" style="margin:4px 0 8px;"><strong>Auto-fix preview changes:</strong> ' + escHtml(b.applied_fixes.join(' | ')) + '</p>');
+                        $card.append($fixes);
+                    }
+
+                    if (issues.length || b.can_auto_fix) {
+                        const $details = $('<details style="margin-top:6px;"></details>');
+                        $details.append('<summary style="cursor:pointer;">Review / Edit ' + (b.can_auto_fix ? 'Proposed Fix' : 'Current') + ' SFC</summary>');
+                        const $ta = $('<textarea class="awx-step8-sfc large-text code" rows="10" style="margin-top:8px;"></textarea>').val(b.can_auto_fix ? b.proposed_sfc : b.current_sfc);
+                        $details.append($ta);
+                        $card.append($details);
+
+                        const $actions = $('<p style="margin:10px 0 0;"></p>');
+                        const btnLabel = b.can_auto_fix ? 'Apply Suggested Fix (Save Revision & Backup)' : 'Save Edited SFC (Save Revision & Backup)';
+                        $actions.append('<button type="button" class="button button-primary awx-step8-apply-btn" data-id="' + b.post_id + '">' + btnLabel + '</button>');
+                        $card.append($actions);
+                    }
+
+                    $results.append($card);
+                }
+            }
+
+            function runStep8Audit() {
+                const $progress = $('#awx-step8-progress');
+                $('#awx-step8-progress-text').text('Auditing all published dgb/ blocks...');
+                $progress.css('display', 'inline-flex');
+                ajax('awx_mig_audit_dgb_blocks', { include_fixes: 1 }, function(data){
+                    $progress.hide();
+                    auditedBlocks = data.blocks || [];
+                    renderStep8Results();
+                    showNotice('Site-wide audit completed across ' + auditedBlocks.length + ' dgb/ block(s).');
+                });
+            }
+
+            $('#awx-run-step8-audit').on('click', runStep8Audit);
+            $('#awx-step8-only-issues').on('change', renderStep8Results);
+
+            $(document).on('click', '.awx-step8-apply-btn', function(){
+                const $btn = $(this);
+                const postId = parseInt($btn.data('id'), 10);
+                const $card = $btn.closest('.awx-step8-block-card');
+                const sfc = $card.find('.awx-step8-sfc').val();
+                if (!confirm('Save a WordPress revision + backup and apply this fix to Post #' + postId + '?')) return;
+                $btn.prop('disabled', true);
+                ajax('awx_mig_apply_dgb_fix', { post_id: postId, sfc: sfc, purge_cache: 1, mark_done: 1 }, function(data){
+                    markStepDone(8);
+                    showNotice(data.message);
+                    runStep8Audit();
+                });
+            });
+
+            $(document).on('click', '.awx-step8-restore-btn', function(){
+                const postId = parseInt($(this).data('id'), 10);
+                if (!confirm('Restore Post #' + postId + ' from its pre-fix backup?')) return;
+                ajax('awx_mig_restore_dgb_fix', { post_id: postId }, function(data){
+                    showNotice(data.message);
+                    runStep8Audit();
+                });
+            });
+
+            $('#awx-apply-all-fixes').on('click', async function(){
+                const fixable = auditedBlocks.filter(b => b.can_auto_fix);
+                if (!fixable.length) return;
+                if (!confirm('Create WordPress revisions + backups and apply auto-fixes to ' + fixable.length + ' block(s)?')) return;
+
+                const $btn = $(this).prop('disabled', true);
+                const $progress = $('#awx-step8-progress');
+                const $progressText = $('#awx-step8-progress-text');
+                $progress.css('display', 'inline-flex');
+
+                let okCount = 0;
+                let failCount = 0;
+                for (let i = 0; i < fixable.length; i++) {
+                    const b = fixable[i];
+                    const $card = $('.awx-step8-block-card[data-post-id="' + b.post_id + '"]');
+                    const sfc = $card.length ? $card.find('.awx-step8-sfc').val() : b.proposed_sfc;
+                    $progressText.text('Fixing ' + (i + 1) + ' of ' + fixable.length + ': dgb/' + b.slug + '...');
+                    try {
+                        const res = await $.post(ajaxurl, {
+                            action: 'awx_mig_apply_dgb_fix',
+                            nonce: NONCE,
+                            post_id: b.post_id,
+                            sfc: sfc,
+                            purge_cache: (i === fixable.length - 1) ? 1 : 0,
+                            mark_done: (i === fixable.length - 1 && failCount === 0) ? 1 : 0
+                        });
+                        if (res && res.success) {
+                            okCount++;
+                        } else {
+                            failCount++;
+                        }
+                    } catch (e) {
+                        failCount++;
+                    }
+                }
+
+                $progress.hide();
+                $btn.prop('disabled', false);
+                if (failCount === 0) {
+                    markStepDone(8);
+                    showNotice('Applied fixes to all ' + okCount + ' block(s) (revisions & backups saved) and purged caches.');
+                } else {
+                    showNotice('Applied ' + okCount + ' fix(es), ' + failCount + ' failed.', 'warning');
+                }
+                runStep8Audit();
             });
         })(jQuery);
         </script>
