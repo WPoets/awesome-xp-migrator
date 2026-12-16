@@ -276,3 +276,32 @@ awx_assert_same(
     $urlImageAttrs['content.hero_image'],
     'Image URL string must resolve attachment ID via attachment_url_to_postid'
 );
+
+// 6. Nested repeater image hydration must work even WITHOUT acf_fields or dgb_controls metadata
+$noMetaOfferingAttrs = Migration_Blocks::convert_acf_attrs_to_dgb(
+    [
+        'section_title'                       => 'Our Offerings',
+        '_section_title'                      => 'field_68cd149f0f655',
+        'parent_tabs_0_tab_title'             => 'Website Migration',
+        '_parent_tabs_0_tab_title'            => 'field_68cd14a32eaed',
+        'parent_tabs_0_child_tabs_0_tab_name' => 'Webflow to WordPress',
+        'parent_tabs_0_child_tabs_0_tab_image'=> 1266867,
+        'parent_tabs_0_child_tabs_0_link'     => '/services/webflow-to-wordpress-migration/',
+        'parent_tabs_0_child_tabs'            => 1,
+        'parent_tabs'                         => 1,
+    ],
+    [
+        'section_title' => 'content.section_title',
+        'parent_tabs'   => 'content.parent_tabs',
+    ]
+);
+awx_assert_same(
+    [
+        'id'  => 1266867,
+        'url' => 'https://example.com/wp-content/uploads/2025/scalable-design.png',
+        'alt' => 'Scalable Design Alt',
+    ],
+    $noMetaOfferingAttrs['content.parent_tabs'][0]['child_tabs'][0]['tab_image'],
+    'Nested repeater tab_image must hydrate even when acf_fields and dgb_controls are absent'
+);
+

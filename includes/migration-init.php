@@ -367,27 +367,35 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
 
     $items = [];
     foreach ($by_target as $slug => $spec) {
+        $sfc = Migration_Blocks::generate_dgb_sfc(
+            $slug,
+            $spec['title'],
+            $spec['field_map'],
+            $spec['repeaters'],
+            $spec['extra_params'],
+            $spec['legacy_template'],
+            [
+                'description'      => $spec['description'],
+                'array_fields'     => $spec['array_fields'],
+                'nested_repeaters' => $spec['nested_repeaters'],
+            ],
+            $spec['acf_fields']
+        );
         $items[] = [
-            'slug'  => $slug,
-            'title' => $spec['title'],
-            'sfc'   => Migration_Blocks::generate_dgb_sfc(
-                $slug,
-                $spec['title'],
-                $spec['field_map'],
-                $spec['repeaters'],
-                $spec['extra_params'],
-                $spec['legacy_template'],
-                [
-                    'description'      => $spec['description'],
-                    'array_fields'     => $spec['array_fields'],
-                    'nested_repeaters' => $spec['nested_repeaters'],
-                ],
-                $spec['acf_fields']
-            ),
+            'slug'     => $slug,
+            'title'    => $spec['title'],
+            'sfc'      => $sfc,
+            'warnings' => Migration_Blocks::audit_dgb_sfc($sfc),
         ];
     }
 
     wp_send_json_success(['items' => $items]);
+});
+
+add_action('wp_ajax_awx_mig_audit_dgb_blocks', function () {
+    verify_ajax();
+    $results = Migration_Blocks::audit_saved_dgb_blocks();
+    wp_send_json_success(['blocks' => $results]);
 });
 
 add_action('wp_ajax_awx_mig_create_dgb_block', function () {

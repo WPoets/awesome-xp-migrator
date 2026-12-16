@@ -193,8 +193,10 @@ class Migration_Admin
                             <p>
                                 <button type="button" class="button" id="awx-preview-dgb-sfcs">Generate SFC Previews</button>
                                 <button type="button" class="button button-primary" id="awx-create-all-dgb">Create / Update All <code>dgb/</code> Blocks</button>
+                                <button type="button" class="button" id="awx-audit-saved-dgb">Audit All Saved <code>dgb/</code> Blocks</button>
                                 <button type="button" class="button button-primary awx-goto-step-6" style="<?php echo $step5_done ? '' : 'display:none;'; ?>">Continue to Step 6: Identify Pages →</button>
                             </p>
+                            <div id="awx-dgb-audit-results"></div>
                             <div id="awx-dgb-preview-list"></div>
                             <div id="awx-step5-next-bar" style="display:<?php echo $step5_done ? 'flex' : 'none'; ?>; margin-top:14px; padding-top:12px; border-top:1px solid #dcdcde; justify-content:space-between; align-items:center;">
                                 <span id="awx-step5-summary" class="description"><?php echo $step5_done ? 'Step 5 completed — dgb/ blocks are ready.' : ''; ?></span>
@@ -513,12 +515,50 @@ class Migration_Admin
                     }
                     for (const item of items) {
                         const $card = $('<div class="awx-card"></div>').attr('data-slug', item.slug);
-                        const $h4 = $('<h4></h4>').append($('<code></code>').text('dgb/' + item.slug)).append(' — ' + (item.title || '') + ' ').append('<span class="awx-block-create-status"></span>');
+                        const warns = Array.isArray(item.warnings) ? item.warnings : [];
+                        const badgeHtml = warns.length
+                            ? '<span class="awx-status-warn">⚠ ' + warns.length + ' warning(s)</span>'
+                            : '<span class="awx-status-ok">✓ Clean</span>';
+                        const $h4 = $('<h4></h4>').append($('<code></code>').text('dgb/' + item.slug)).append(' — ' + escHtml(item.title || '') + ' ').append(badgeHtml + ' ').append('<span class="awx-block-create-status"></span>');
+                        $card.append($h4);
+                        if (warns.length) {
+                            const $ul = $('<ul style="margin:6px 0 10px 18px; color:#b32d2e;"></ul>');
+                            for (const w of warns) {
+                                $ul.append($('<li></li>').text(w));
+                            }
+                            $card.append($ul);
+                        }
                         // Use .val() so </textarea> or HTML tags inside item.sfc never break the DOM
                         const $ta = $('<textarea class="awx-dgb-sfc large-text code" rows="10"></textarea>').val(item.sfc);
-                        $card.append($h4).append($ta);
+                        $card.append($ta);
                         $list.append($card);
                     }
+                });
+            });
+
+            $('#awx-audit-saved-dgb').on('click', function(){
+                const $box = $('#awx-dgb-audit-results').html('<p class="description">Auditing all saved <code>aw_gb_blocks</code>...</p>');
+                ajax('awx_mig_audit_dgb_blocks', {}, function(data){
+                    const blocks = data.blocks || [];
+                    if (!blocks.length) {
+                        $box.html('<p class="description">No published <code>aw_gb_blocks</code> found.</p>');
+                        return;
+                    }
+                    const flagged = blocks.filter(b => (b.warnings || []).length > 0);
+                    if (!flagged.length) {
+                        $box.html('<p class="awx-status-ok">✓ Audited ' + blocks.length + ' saved <code>dgb/</code> block(s) — 0 warnings found.</p>');
+                        return;
+                    }
+                    let html = '<div class="awx-card"><p class="awx-status-warn"><strong>Audit found warnings in ' + flagged.length + ' of ' + blocks.length + ' saved <code>dgb/</code> block(s):</strong></p><ul>';
+                    for (const b of flagged) {
+                        html += '<li><code>dgb/' + escHtml(b.slug) + '</code> (#' + b.post_id + ')<ul>';
+                        for (const w of b.warnings) {
+                            html += '<li class="awx-status-warn">' + escHtml(w) + '</li>';
+                        }
+                        html += '</ul></li>';
+                    }
+                    html += '</ul></div>';
+                    $box.html(html);
                 });
             });
 
