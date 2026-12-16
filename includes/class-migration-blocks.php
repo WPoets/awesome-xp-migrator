@@ -150,6 +150,32 @@ class Migration_Blocks
             }
         }
 
+        // Share registered metadata (e.g. `service_handler`, `description`) with slug-equivalent entries
+        // such as `acf/why-choose-us-block-` (from post_content) vs `acf/why-choose-us-block` (registered).
+        $meta_by_norm = [];
+        foreach ($inventory as $full => $entry) {
+            $norm = self::sanitize_block_slug($full);
+            if ($norm !== '' && !empty($entry['service_handler'])) {
+                $meta_by_norm[$norm] = $entry;
+            }
+        }
+        foreach ($inventory as $full => &$entry) {
+            $norm = self::sanitize_block_slug($full);
+            if ($norm !== '' && isset($meta_by_norm[$norm])) {
+                $src_entry = $meta_by_norm[$norm];
+                if (empty($entry['service_handler']) && !empty($src_entry['service_handler'])) {
+                    $entry['service_handler'] = $src_entry['service_handler'];
+                }
+                if (empty($entry['description']) && !empty($src_entry['description'])) {
+                    $entry['description'] = $src_entry['description'];
+                }
+                if (!empty($src_entry['registered']) && !empty($src_entry['title'])) {
+                    $entry['title'] = $src_entry['title'];
+                }
+            }
+        }
+        unset($entry);
+
         // Enrich from ACF Pro field groups + service_handler templates and mark whether `dgb/<slug>` exists
         foreach ($inventory as $full => &$item) {
             $item['acf_fields'] = self::fetch_acf_pro_fields_for_block($full);
@@ -353,8 +379,9 @@ class Migration_Blocks
             'instructions' => trim((string) ($f['instructions'] ?? '')),
             'choices'      => is_array($f['choices'] ?? null) ? $f['choices'] : [],
             'post_type'    => (array) ($f['post_type'] ?? []),
-            'taxonomy'     => (string) ($f['taxonomy'] ?? ''),
-            'multiple'     => $is_multi,
+            'taxonomy'      => (string) ($f['taxonomy'] ?? ''),
+            'multiple'      => $is_multi,
+            'return_format' => strtolower((string) ($f['return_format'] ?? '')),
         ];
 
         if (!empty($f['sub_fields']) && is_array($f['sub_fields'])) {
@@ -371,11 +398,19 @@ class Migration_Blocks
     }
 
     /**
+     * Check whether a string looks like an ACF field key (`field_...`).
+     */
+    private static function is_acf_field_key(string $key): bool
+    {
+        return preg_match('/^field_[a-zA-Z0-9_-]+$/', $key) === 1;
+    }
+
+    /**
      * Resolve an ACF `field_...` key to its normalized field metadata via `acf_get_field()`.
      */
     public static function resolve_acf_field_by_key(string $field_key): ?array
     {
-        if (!preg_match('/^field_[a-zA-Z0-9]+$/', $field_key)) {
+        if (!self::is_acf_field_key($field_key)) {
             return null;
         }
         if (array_key_exists($field_key, self::$acf_field_cache)) {
@@ -428,7 +463,7 @@ class Migration_Blocks
 
         // First pass: extract top-level companion `_fieldname => field_xxx` pairs (skip repeater-row keys)
         foreach ($data as $k => $v) {
-            if (is_string($k) && strpos($k, '_') === 0 && is_string($v) && preg_match('/^field_[a-zA-Z0-9]+$/', $v)) {
+            if (is_string($k) && strpos($k, '_') === 0 && is_string($v) && self::is_acf_field_key($v)) {
                 $clean_name = substr($k, 1);
                 if ($clean_name === '') {
                     continue;
@@ -442,7 +477,7 @@ class Migration_Blocks
         }
 
         $resolve_key = function (string $k) use ($key_to_name, &$field_keys): string {
-            if (preg_match('/^field_[a-zA-Z0-9]+$/', $k)) {
+            if (self::is_acf_field_key($k)) {
                 if (isset($key_to_name[$k])) {
                     return $key_to_name[$k];
                 }
@@ -614,11 +649,15 @@ class Migration_Blocks
         }
 
         $slug = preg_replace('/^acf\//i', '', trim($block_name));
-        $candidates = array_values(array_unique([
+        $trimmed = trim((string) $slug, '-_');
+        $candidates = array_values(array_unique(array_filter([
             'acf/' . $slug,
             'acf/' . str_replace('-', '_', $slug),
             'acf/' . str_replace('_', '-', $slug),
-        ]));
+            $trimmed !== '' ? 'acf/' . $trimmed : '',
+            $trimmed !== '' ? 'acf/' . str_replace('-', '_', $trimmed) : '',
+            $trimmed !== '' ? 'acf/' . str_replace('_', '-', $trimmed) : '',
+        ])));
 
         $groups = [];
         foreach ($candidates as $cand) {
@@ -713,7 +752,7 @@ class Migration_Blocks
     {
         $resolve_attr = function (string $field) use ($field_map): string {
             $mapped = $field_map[$field] ?? '';
-            if (($mapped === '' || $mapped === '_skip') && preg_match('/^field_[a-zA-Z0-9]+$/', $field)) {
+            if (($mapped === '' || $mapped === '_skip') && self::is_acf_field_key($field)) {
                 $resolved = self::resolve_acf_field_by_key($field);
                 if ($resolved && !empty($resolved['name']) && isset($field_map[$resolved['name']])) {
                     $mapped = $field_map[$resolved['name']];
@@ -916,6 +955,69 @@ class Migration_Blocks
             },
             (string) $rewritten
         );
+
+        // Adapt `[php.attachment_url_to_postid p1="{<image_path>}" set="template.id" /]` for hydrated
+        // DGB image objects (`{id, url, alt}`), avoiding nested `[if.*]` tags inside outer conditions.
+        $rewritten = preg_replace_callback(
+            '/\[php\.attachment_url_to_postid\s+p1=[\'"]\{([^\}]+?)\}[' . "'" . '"]\s+(?:o\.)?set=[\'"]([^\'"]+)[\'"]\s*\/?\]/i',
+            function ($m) {
+                $path = preg_replace('/\.url$/', '', trim($m[1]));
+                return '[aw2.get ' . $path . '.id o.set="' . $m[2] . '" /]';
+            },
+            (string) $rewritten
+        );
+
+        // When forwarding DGB `{id, url, alt}` media fields into `[v3uiblocks.* data="{template.data}" /]`,
+        // unwrap `.id` or `.url` according to the legacy ACF field's `return_format`.
+        if ($has_local_template_data && !empty($acf_fields) && stripos((string) $rewritten, '[v3uiblocks.') !== false) {
+            $media_formats = [];
+            $collect_media_formats = function (array $fields) use (&$collect_media_formats, &$media_formats): void {
+                foreach ($fields as $fname => $fmeta) {
+                    if (!is_array($fmeta)) {
+                        continue;
+                    }
+                    $ftype = (string) ($fmeta['type'] ?? '');
+                    $rf    = strtolower((string) ($fmeta['return_format'] ?? ''));
+                    $key   = (string) ($fmeta['name'] ?? $fname);
+                    if (in_array($ftype, ['image', 'file'], true) && in_array($rf, ['id', 'url'], true) && $key !== '') {
+                        $media_formats[$key] = $rf;
+                    }
+                    if (!empty($fmeta['sub_fields']) && is_array($fmeta['sub_fields'])) {
+                        $collect_media_formats($fmeta['sub_fields']);
+                    }
+                }
+            };
+            $collect_media_formats($acf_fields);
+
+            if (!empty($media_formats)) {
+                $media_attr_formats = [];
+                foreach ($media_formats as $mf_name => $mf_rf) {
+                    $media_attr_formats[$resolve_attr($mf_name)] = $mf_rf;
+                }
+                $rewritten = preg_replace_callback(
+                    '/(\[template\.get\s+)([a-zA-Z0-9_.-]+)(\s*\/?\])/i',
+                    function ($m) use ($media_attr_formats) {
+                        $attr = $m[2];
+                        if (!isset($media_attr_formats[$attr])) {
+                            return $m[0];
+                        }
+                        return $m[1] . $attr . '.' . $media_attr_formats[$attr] . $m[3];
+                    },
+                    (string) $rewritten
+                );
+                $rewritten = preg_replace_callback(
+                    '/(\[aw2\.get\s+@[a-zA-Z0-9_-]+\.item\.)([a-zA-Z0-9_-]+)(\s+[^\]]*\])/i',
+                    function ($m) use ($media_formats) {
+                        $field = $m[2];
+                        if (!isset($media_formats[$field])) {
+                            return $m[0];
+                        }
+                        return $m[1] . $field . '.' . $media_formats[$field] . $m[3];
+                    },
+                    (string) $rewritten
+                );
+            }
+        }
 
         $indented = preg_replace('/^/m', '  ', (string) $rewritten);
         return "<div [template.get wp.wrapper_attributes /]>\n{$indented}\n</div>";
@@ -1136,7 +1238,7 @@ class Migration_Blocks
                 continue;
             }
             $acf_meta = $acf_fields[$old_key] ?? ($acf_by_key[$old_key] ?? null);
-            if ($acf_meta === null && preg_match('/^field_[a-zA-Z0-9]+$/', (string) $old_key)) {
+            if ($acf_meta === null && self::is_acf_field_key((string) $old_key)) {
                 $acf_meta = self::resolve_acf_field_by_key((string) $old_key);
             }
             $acf_meta = is_array($acf_meta) ? $acf_meta : [];
@@ -1629,6 +1731,96 @@ SFC;
     }
 
     /**
+     * Hydrate an attachment ID or URL into DGB's `{id, url, alt}` media object shape.
+     *
+     * @param mixed $raw
+     * @return array{id:int, url:string, alt:string}|string
+     */
+    private static function hydrate_dgb_media_item($raw)
+    {
+        $id  = 0;
+        $url = '';
+        $alt = '';
+
+        if (is_array($raw)) {
+            $id  = (int) ($raw['id'] ?? 0);
+            $url = (string) ($raw['url'] ?? '');
+            $alt = (string) ($raw['alt'] ?? '');
+        } elseif (is_numeric($raw)) {
+            $id = (int) $raw;
+        } elseif (is_string($raw) && trim($raw) !== '') {
+            $url = trim($raw);
+        }
+
+        if ($id <= 0 && $url === '') {
+            return '';
+        }
+
+        if ($id <= 0 && $url !== '' && function_exists('attachment_url_to_postid')) {
+            $id = (int) attachment_url_to_postid($url);
+        }
+        if ($id > 0 && $url === '' && function_exists('wp_get_attachment_url')) {
+            $resolved_url = wp_get_attachment_url($id);
+            if (is_string($resolved_url)) {
+                $url = $resolved_url;
+            }
+        }
+        if ($id > 0 && $alt === '' && function_exists('get_post_meta')) {
+            $alt = (string) get_post_meta($id, '_wp_attachment_image_alt', true);
+        }
+
+        return [
+            'id'  => $id,
+            'url' => $url,
+            'alt' => $alt,
+        ];
+    }
+
+    /**
+     * Recursively hydrate `image`, `file`, `post-select`, `taxonomy-select`, and nested
+     * `row_repeater` fields inside repeater rows.
+     */
+    private static function hydrate_repeater_rows(array $rows, array $dgb_repeater_fields = [], array $acf_sub_fields = []): array
+    {
+        $dgb_by_name = [];
+        foreach ($dgb_repeater_fields as $df) {
+            if (is_array($df) && !empty($df['name'])) {
+                $dgb_by_name[(string) $df['name']] = $df;
+            }
+        }
+
+        $out = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            foreach ($row as $sub_key => $sub_val) {
+                $sf_dgb = $dgb_by_name[$sub_key] ?? null;
+                $sf_acf = $acf_sub_fields[$sub_key] ?? null;
+                $sf_type = $sf_dgb['type'] ?? self::map_acf_type_to_dgb((string) ($sf_acf['type'] ?? ''), (string) $sub_key);
+
+                if (($sf_type === 'row_repeater' || ($sf_acf && ($sf_acf['type'] ?? '') === 'repeater')) && is_array($sub_val)) {
+                    $row[$sub_key] = self::hydrate_repeater_rows(
+                        $sub_val,
+                        $sf_dgb['repeater_fields'] ?? [],
+                        $sf_acf['sub_fields'] ?? []
+                    );
+                } elseif (in_array($sf_type, ['image', 'file'], true)) {
+                    $row[$sub_key] = self::hydrate_dgb_media_item($sub_val);
+                } elseif ($sf_type === 'post-select') {
+                    $is_multi = is_array($sub_val) || !empty($sf_dgb['multiple']) || !empty($sf_acf['multiple']);
+                    $row[$sub_key] = self::hydrate_post_select_value($sub_val, $is_multi);
+                } elseif ($sf_type === 'taxonomy-select') {
+                    $tax = (string) ($sf_dgb['taxonomy'] ?? ($sf_acf['taxonomy'] ?? ''));
+                    $row[$sub_key] = self::hydrate_taxonomy_select_value($sub_val, $tax);
+                }
+            }
+            $out[] = $row;
+        }
+        return $out;
+    }
+
+    /**
      * Convert ACF block `data` array into flat DGB attributes using field_map and extra_params.
      *
      * @param array $context Optional context (`acf_block`, `target_slug`, `acf_fields`, `dgb_controls`)
@@ -1689,7 +1881,14 @@ SFC;
             );
 
             $is_repeater = ($dgb_ctrl && ($dgb_ctrl['type'] ?? '') === 'row_repeater')
-                || ($acf_meta && ($acf_meta['type'] ?? '') === 'repeater');
+                || ($acf_meta && ($acf_meta['type'] ?? '') === 'repeater')
+                || isset($parsed['repeaters'][$old_key]);
+
+            $is_media = !$is_post_select && !$is_taxonomy_select && !$is_repeater && (
+                ($dgb_ctrl && in_array($dgb_ctrl['type'] ?? '', ['image', 'file'], true))
+                || ($acf_meta && in_array($acf_meta['type'] ?? '', ['image', 'file'], true))
+                || (!$dgb_ctrl && !$acf_meta && in_array(self::map_acf_type_to_dgb('', (string) $old_key), ['image', 'file'], true))
+            );
 
             if ($is_post_select || $is_taxonomy_select) {
                 if ($is_post_select) {
@@ -1707,9 +1906,12 @@ SFC;
                 }
                 $attrs['_data'][$target] = $hydrated;
                 $attrs['_data'][$bare_name] = $hydrated;
-            } elseif ($is_repeater && !is_array($val)) {
-                // An empty ACF repeater stores its row count ("0" / ""); emit [] for DGB row_repeater
-                $attrs[$target] = [];
+            } elseif ($is_repeater) {
+                $attrs[$target] = is_array($val)
+                    ? self::hydrate_repeater_rows($val, $dgb_ctrl['repeater_fields'] ?? [], $acf_meta['sub_fields'] ?? [])
+                    : [];
+            } elseif ($is_media) {
+                $attrs[$target] = self::hydrate_dgb_media_item($val);
             } else {
                 $attrs[$target] = $val;
             }

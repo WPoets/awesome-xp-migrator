@@ -255,10 +255,27 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
     verify_ajax();
     $state = Migration_Admin::get_state();
     $mappings = $state['block_mappings'] ?? [];
-    $scan_pts = !empty($state['scan_post_types']) && is_array($state['scan_post_types'])
-        ? $state['scan_post_types']
-        : ['page', 'post', 'wp_block'];
+    if (!empty($state['scan_post_types']) && is_array($state['scan_post_types'])) {
+        $scan_pts = $state['scan_post_types'];
+    } elseif (function_exists('get_post_types')) {
+        $scan_pts = array_values(array_diff(array_values(get_post_types(['public' => true], 'names')), ['attachment']));
+        if (!in_array('wp_block', $scan_pts, true)) {
+            $scan_pts[] = 'wp_block';
+        }
+    } else {
+        $scan_pts = ['page', 'post', 'wp_block'];
+    }
     $discovered = Migration_Blocks::discover_acf_blocks($scan_pts);
+
+    $discovered_by_norm = [];
+    foreach ($discovered as $dk => $dv) {
+        $dn = Migration_Blocks::sanitize_block_slug((string) $dk);
+        if ($dn !== '') {
+            if (!isset($discovered_by_norm[$dn]) || (!empty($dv['acf_fields']) && empty($discovered_by_norm[$dn]['acf_fields']))) {
+                $discovered_by_norm[$dn] = $dv;
+            }
+        }
+    }
 
     $by_target = [];
     foreach ($mappings as $acf_name => $cfg) {
@@ -266,13 +283,25 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
         if ($slug === '') {
             continue;
         }
+        $disc = $discovered[$acf_name] ?? ($discovered_by_norm[Migration_Blocks::sanitize_block_slug((string) $acf_name)] ?? []);
+        if (empty($disc['acf_fields'])) {
+            $fallback_fields = Migration_Blocks::fetch_acf_pro_fields_for_block((string) $acf_name);
+            if (!empty($fallback_fields)) {
+                $disc['acf_fields'] = $fallback_fields;
+                foreach ($fallback_fields as $fn => $fm) {
+                    if (($fm['type'] ?? '') === 'repeater' && !empty($fm['sub_fields'])) {
+                        $disc['repeaters'][$fn] = array_keys($fm['sub_fields']);
+                    }
+                }
+            }
+        }
         if (!isset($by_target[$slug])) {
-            $title = $discovered[$acf_name]['title'] ?? ucwords(str_replace(['-', '_'], ' ', $slug));
+            $title = $disc['title'] ?? ucwords(str_replace(['-', '_'], ' ', $slug));
             $by_target[$slug] = [
-                'slug'            => $slug,
-                'title'           => $title,
-                'description'     => $discovered[$acf_name]['description'] ?? '',
-                'legacy_template' => $discovered[$acf_name]['legacy_template'] ?? '',
+                'slug'             => $slug,
+                'title'            => $title,
+                'description'      => $disc['description'] ?? '',
+                'legacy_template'  => $disc['legacy_template'] ?? '',
                 'field_map'        => [],
                 'repeaters'        => [],
                 'nested_repeaters' => [],
@@ -280,12 +309,12 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
                 'array_fields'     => [],
                 'extra_params'     => [],
             ];
-        } elseif ($by_target[$slug]['legacy_template'] === '' && !empty($discovered[$acf_name]['legacy_template'])) {
-            $by_target[$slug]['legacy_template'] = $discovered[$acf_name]['legacy_template'];
+        } elseif ($by_target[$slug]['legacy_template'] === '' && !empty($disc['legacy_template'])) {
+            $by_target[$slug]['legacy_template'] = $disc['legacy_template'];
         }
         $saved_fmap = is_array($cfg['field_map'] ?? null) ? $cfg['field_map'] : [];
-        $disc_reps  = $discovered[$acf_name]['repeaters'] ?? [];
-        $disc_fields = $discovered[$acf_name]['fields'] ?? [];
+        $disc_reps  = $disc['repeaters'] ?? [];
+        $disc_fields = $disc['fields'] ?? [];
         if (!empty($disc_reps)) {
             $rep_sub_set = [];
             foreach ($disc_reps as $sub_list) {
@@ -310,11 +339,11 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
         }
         $by_target[$slug]['field_map'] = array_merge(
             $by_target[$slug]['field_map'],
-            $discovered[$acf_name]['suggested_mapping'] ?? [],
+            $disc['suggested_mapping'] ?? [],
             $saved_fmap
         );
-        $by_target[$slug]['repeaters'] = array_merge($by_target[$slug]['repeaters'], $discovered[$acf_name]['repeaters'] ?? []);
-        foreach (($discovered[$acf_name]['nested_repeaters'] ?? []) as $rep_k => $n_map) {
+        $by_target[$slug]['repeaters'] = array_merge($by_target[$slug]['repeaters'], $disc['repeaters'] ?? []);
+        foreach (($disc['nested_repeaters'] ?? []) as $rep_k => $n_map) {
             foreach ($n_map as $n_sub => $n_keys) {
                 $by_target[$slug]['nested_repeaters'][$rep_k][$n_sub] = array_values(array_unique(array_merge(
                     $by_target[$slug]['nested_repeaters'][$rep_k][$n_sub] ?? [],
@@ -322,10 +351,10 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
                 )));
             }
         }
-        $by_target[$slug]['acf_fields'] = array_merge($by_target[$slug]['acf_fields'], $discovered[$acf_name]['acf_fields'] ?? []);
+        $by_target[$slug]['acf_fields'] = array_merge($by_target[$slug]['acf_fields'], $disc['acf_fields'] ?? []);
         $by_target[$slug]['array_fields'] = array_values(array_unique(array_merge(
             $by_target[$slug]['array_fields'],
-            $discovered[$acf_name]['array_fields'] ?? []
+            $disc['array_fields'] ?? []
         )));
         foreach (($cfg['extra_attrs'] ?? []) as $attr => $val) {
             if (!isset($by_target[$slug]['extra_params'][$attr])) {
