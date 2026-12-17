@@ -941,6 +941,93 @@ class Migration_Blocks
     }
 
     /**
+     * Inspect delegated services called in a template (`[<handler>.<mod>.<tpl> ...]`) to infer
+     * whether each `template.data.<key>` media input is consumed as an attachment `id`
+     * (e.g. `php.wp_get_attachment_image_*`, `wp.image_resize id=`) or a `url`
+     * (e.g. `<img src="...">`, `image_url=`).
+     *
+     * @return array<string, array{format:string, service:string}> Keyed by `template.data` key name
+     */
+    private static function detect_delegated_media_expectations(string $render_body, int $depth = 0, array $visited = []): array
+    {
+        if ($depth >= 2) {
+            return [];
+        }
+        $expectations = [];
+        if (!preg_match_all('/\[([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)\b[^\]]*\]/i', $render_body, $matches, PREG_SET_ORDER)) {
+            return [];
+        }
+
+        $scan_tpl = static function (string $tpl_body, string $svc) use (&$expectations): void {
+            // Expects ID: wp_get_attachment_*(p1="{template.data.<key>}"), get_post_thumbnail_*(p1="..."), wp.image_resize(id="...")
+            if (preg_match_all('/\[(?:php\.wp_get_attachment_[a-z0-9_]+|php\.get_post_thumbnail_[a-z0-9_]+)\b[^\]]*?\bp1=[\'"]\{\{?(?:template\.data|module\.data|data)\.([a-zA-Z0-9_-]+)\s*\}\}?[\'"]/i', $tpl_body, $idm)) {
+                foreach ($idm[1] as $key) {
+                    $expectations[$key] = ['format' => 'id', 'service' => $svc];
+                }
+            }
+            if (preg_match_all('/\[wp\.image_resize\b[^\]]*?\bid=[\'"]\{\{?(?:template\.data|module\.data|data)\.([a-zA-Z0-9_-]+)\s*\}\}?[\'"]/i', $tpl_body, $irm)) {
+                foreach ($irm[1] as $key) {
+                    $expectations[$key] = ['format' => 'id', 'service' => $svc];
+                }
+            }
+            // Expects URL: <img src="[template.data.<key> /]">, <img src="[template.get data.<key> /]">, image_url="{template.data.<key>}"
+            if (preg_match_all('/\bsrc=[\'"](?:\[(?:template\.data|module\.data|data)\.([a-zA-Z0-9_-]+)\s*\/?\]|\[(?:template|module)\.get\s+data\.([a-zA-Z0-9_-]+)\s*\/?\])[\'"]/i', $tpl_body, $um)) {
+                foreach ($um[1] as $i => $k1) {
+                    $key = $k1 !== '' ? $k1 : ($um[2][$i] ?? '');
+                    if ($key !== '' && !isset($expectations[$key])) {
+                        $expectations[$key] = ['format' => 'url', 'service' => $svc];
+                    }
+                }
+            }
+            if (preg_match_all('/\b(?:image_url|media_url)=[\'"]\{\{?(?:template\.data|module\.data|data)\.([a-zA-Z0-9_-]+)\s*\}\}?[\'"]/i', $tpl_body, $ium)) {
+                foreach ($ium[1] as $key) {
+                    if (!isset($expectations[$key])) {
+                        $expectations[$key] = ['format' => 'url', 'service' => $svc];
+                    }
+                }
+            }
+        };
+
+        foreach ($matches as $m) {
+            $handler = $m[1];
+            $mod     = $m[2];
+            $tpl     = $m[3];
+            if (!self::is_delegated_service_handler($handler)) {
+                continue;
+            }
+            $svc_key = "{$handler}.{$mod}.{$tpl}";
+            $vkey = strtolower($svc_key);
+            if (isset($visited[$vkey])) {
+                continue;
+            }
+            $visited[$vkey] = true;
+
+            $src = self::fetch_raw_service_template($handler, $mod, $tpl);
+            if (!$src['found']) {
+                continue;
+            }
+            $scan_tpl($src['body'], $svc_key);
+
+            if ($src['post_content'] !== '' && preg_match_all('/\[templates\.get\s+([a-zA-Z0-9_-]+)[^\]]*\]/i', $src['body'], $tm)) {
+                foreach ($tm[1] as $sub_tpl) {
+                    $sub_body = self::extract_named_template($src['post_content'], $sub_tpl);
+                    if ($sub_body !== '') {
+                        $scan_tpl($sub_body, "{$handler}.{$mod}.{$sub_tpl}");
+                    }
+                }
+            }
+
+            foreach (self::detect_delegated_media_expectations($src['body'], $depth + 1, $visited) as $k => $exp) {
+                if (!isset($expectations[$k])) {
+                    $expectations[$k] = $exp;
+                }
+            }
+        }
+
+        return $expectations;
+    }
+
+    /**
      * Query ACF Pro field groups assigned to an `acf/` block (tries hyphenated & underscored names).
      *
      * @return array<string, array> Keyed by ACF field name
@@ -1524,13 +1611,31 @@ class Migration_Blocks
             foreach (array_keys($media_all_names) as $mk_name) {
                 $media_attr_all[$resolve_attr($mk_name)] = $media_formats[$mk_name] ?? 'url';
             }
+            $delegated_media_exp = $has_local_template_data ? self::detect_delegated_media_expectations((string) $rewritten) : [];
 
             // Inside `[arr.create set="template.data"]...[/arr.create]`, bare `[template.get <media_attr> /]`
-            // outputs into a scalar array key and MUST unwrap `.url` (or `.id`) rather than returning an array.
+            // outputs into a scalar array key and MUST unwrap `.url` (or `.id` when expected by a delegated service).
             if ($has_local_template_data) {
                 $rewritten = preg_replace_callback(
                     '/(\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"]template\.data[\'"][^\]]*\])(.*?)(\[\/arr\.create\])/is',
-                    function ($am) use ($media_attr_all) {
+                    function ($am) use ($media_attr_all, $delegated_media_exp) {
+                        $inner = preg_replace_callback(
+                            '/\[([a-zA-Z0-9_-]+)\](\[template\.get\s+)([a-zA-Z0-9_.-]+?)(\.(?:id|url))?(\s*\/?\])\[\/\1\]/i',
+                            function ($km) use ($media_attr_all, $delegated_media_exp) {
+                                $data_key = $km[1];
+                                $attr     = $km[3];
+                                $cur_ext  = $km[4] ?? '';
+                                $exp_fmt  = $delegated_media_exp[$data_key]['format'] ?? '';
+                                if ($exp_fmt !== '' && (isset($media_attr_all[$attr]) || $cur_ext !== '')) {
+                                    return "[{$data_key}]{$km[2]}{$attr}.{$exp_fmt}{$km[5]}[/{$data_key}]";
+                                }
+                                if ($cur_ext === '' && isset($media_attr_all[$attr])) {
+                                    return "[{$data_key}]{$km[2]}{$attr}.{$media_attr_all[$attr]}{$km[5]}[/{$data_key}]";
+                                }
+                                return $km[0];
+                            },
+                            $am[2]
+                        );
                         $inner = preg_replace_callback(
                             '/(\[template\.get\s+)([a-zA-Z0-9_.-]+)(\s*\/?\])/i',
                             function ($tm) use ($media_attr_all) {
@@ -1540,7 +1645,7 @@ class Migration_Blocks
                                 }
                                 return $tm[1] . $attr . '.' . $media_attr_all[$attr] . $tm[3];
                             },
-                            $am[2]
+                            (string) $inner
                         );
                         return $am[1] . $inner . $am[3];
                     },
@@ -3078,6 +3183,7 @@ SFC;
             }
         }
         if (!empty($media_attrs)) {
+            $delegated_media_exp = self::detect_delegated_media_expectations($render_clean);
             if (preg_match('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"]template\.data[\'"][^\]]*\](.*?)\[\/arr\.create\]/is', $render_clean, $am)) {
                 foreach (array_keys($media_attrs) as $ma) {
                     if (preg_match('/\[template\.get\s+' . preg_quote($ma, '/') . '\s*\/?\]/i', $am[1])) {
@@ -3088,6 +3194,26 @@ SFC;
                             "Unwrap `{$ma}.url` (or `{$ma}.id` if UI block expects attachment ID) inside `[arr.create set=\"template.data\"]`.",
                             true
                         );
+                    }
+                }
+                if (!empty($delegated_media_exp) && preg_match_all('/\[([a-zA-Z0-9_-]+)\]\[template\.get\s+([a-zA-Z0-9_.-]+?)\.(id|url)\s*\/?\]\[\/\1\]/i', $am[1], $dm, PREG_SET_ORDER)) {
+                    foreach ($dm as $entry) {
+                        $data_key = $entry[1];
+                        $attr     = $entry[2];
+                        $cur_fmt  = strtolower($entry[3]);
+                        if (isset($media_attrs[$attr]) && isset($delegated_media_exp[$data_key])) {
+                            $exp_fmt = $delegated_media_exp[$data_key]['format'];
+                            $exp_svc = $delegated_media_exp[$data_key]['service'];
+                            if ($exp_fmt !== $cur_fmt) {
+                                $add_issue(
+                                    'delegated_media_format_mismatch',
+                                    'error',
+                                    "Key `{$data_key}` passes `{$attr}.{$cur_fmt}`, but `[{$exp_svc}]` consumes `template.data.{$data_key}` as an attachment `{$exp_fmt}`.",
+                                    "Change `[template.get {$attr}.{$cur_fmt} /]` to `[template.get {$attr}.{$exp_fmt} /]` inside `[arr.create set=\"template.data\"]`.",
+                                    true
+                                );
+                            }
+                        }
                     }
                 }
             }

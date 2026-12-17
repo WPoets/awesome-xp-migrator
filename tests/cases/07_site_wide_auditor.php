@@ -111,6 +111,12 @@ class Mock_Wpdb_Delegated_Audit {
                 'post_content' => "[templates.add wrapper]\n<div>[templates.get helper_rows /]</div>\n[/templates.add]\n[templates.add helper_rows]\n[php.have_rows p1=\"rows\"][php.get_sub_field p1=\"label\" /][/php.have_rows]\n[/templates.add]",
             ];
         }
+        if ($slug === 'homepage_blocks' && stripos($like, 'v3uiblocks') !== false) {
+            return (object) [
+                'ID' => 803,
+                'post_content' => "[templates.add new_homepage_banner]\n[php.wp_get_attachment_image_url p1=\"{template.data.image}\" p2=\"1280,400\" set=\"template.url\" /]\n<img src=\"[template.url /]\" />\n[/templates.add]",
+            ];
+        }
         return null;
     }
 }
@@ -208,4 +214,48 @@ awx_assert($foundHaveRows, 'Auditor must detect nested [templates.get helper_row
 
 $fixedDelegated = Migration_Blocks::fix_dgb_sfc($delegatedSfc);
 awx_assert_contains('[template.get content.cta_note /]', $fixedDelegated['fixed_sfc'], 'fix_dgb_sfc must inline aw_elements.cards.cta_strip and rewrite php.the_field');
+
+// 7. Delegated media expectation mismatch: arr.create passes content.image.url while v3uiblocks expects attachment ID for wp_get_attachment_image_url
+$bannerMismatchSfc = <<<'BAN'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+        {"type":"image","name":"image","attr_name":"content.image"}
+      [/fields]
+    [/sections]
+  [/arr.create]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [arr.create set="template.data"]
+    [image][template.get content.image.url /][/image]
+  [/arr.create]
+  [v3uiblocks.homepage_blocks.new_homepage_banner data="{template.data}" /]
+</div>
+[/templates.add]
+BAN;
+
+$mismatchIssues = Migration_Blocks::audit_dgb_sfc_detailed($bannerMismatchSfc);
+awx_assert_same(1, count($mismatchIssues), 'Auditor must flag image .url passed to v3uiblocks wp_get_attachment_image_url');
+awx_assert_same('delegated_media_format_mismatch', $mismatchIssues[0]['code'], 'Issue code must be delegated_media_format_mismatch');
+
+$fixedBanner = Migration_Blocks::fix_dgb_sfc($bannerMismatchSfc);
+awx_assert($fixedBanner['changed'] === true, 'fix_dgb_sfc must fix .url -> .id mismatch');
+awx_assert_contains('[image][template.get content.image.id /][/image]', $fixedBanner['fixed_sfc'], 'fix_dgb_sfc must rewrite content.image.url to content.image.id');
+awx_assert_same([], $fixedBanner['remaining_issues'], 'Fixed banner SFC must have 0 remaining issues');
+
+// Also verify fresh generation from legacy template infers .id even if ACF return_format was url/unset
+$genBanner = Migration_Blocks::generate_dgb_sfc(
+    'new-homepage-banner',
+    'New Homepage Banner',
+    ['image' => 'content.image'],
+    [],
+    [],
+    "[arr.create set=\"template.data\"]\n  [image][template.data.image /][/image]\n[/arr.create]\n[v3uiblocks.homepage_blocks.new_homepage_banner data=\"{template.data}\" /]",
+    [],
+    ['image' => ['name' => 'image', 'type' => 'image', 'return_format' => 'url']]
+);
+awx_assert_contains('[image][template.get content.image.id /][/image]', $genBanner, 'generate_dgb_sfc must infer .id when delegated service passes template.data.image to wp_get_attachment_image_url');
+
 
