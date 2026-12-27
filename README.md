@@ -7,14 +7,38 @@ Standalone, one-time migration plugin to move an `awesome-enterprise-wp` site to
 2. Ensure **Awesome XP** is active, then activate **Awesome XP Migrator**.
 3. Open **Awesome Enterprise → XP Migration** (or click **Migration Wizard** on the Plugins screen).
 
-## 7-Step Checklist
+## 8-Step Checklist
 1. **Pre-Flight & `awesome-css` Check**: Verify `awesome-css` app registration and load/paste `site-skin` `settings.json`.
 2. **Generate Core Tokens**: Convert hex/spacing/type settings into full 50–950 HSL ramps and save to `awesome_core` → `tokens`.
-3. **Legacy CSS Wrapper**: Generate `@layer legacy` compatibility rules mapping old `site-skin` classes to `--awx-*` tokens.
+3. **Legacy CSS Wrapper**: Generate `@layer legacy` compatibility rules mapping old `site-skin` classes to `--awx-*` tokens, FSE full-width `.container` overrides for `dgb/`, single-post, and archive wrappers, and unlayered `.entry-content .font-size-*` overrides.
 4. **Map `acf/` to `dgb/` Blocks**: Discover ACF Pro field groups, `gt_block.*` `service_handler` templates, and post usage; map 1-to-1 or consolidate with extra parameters.
-5. **Create New `dgb/` Blocks**: Scaffold and publish `aw_gb_blocks` SFC posts (preserving legacy `gt_block.*` templates and ACF field `help` text).
+5. **Create New `dgb/` Blocks**: Scaffold and publish `aw_gb_blocks` SFC posts (preserving legacy `gt_block.*` templates and ACF field `help` text, inlining delegated ACF services when needed).
 6. **Identify Pages with `acf/` Blocks**: Scan pages, posts, CPTs, and patterns.
-7. **Replace `acf/` with `dgb/` Blocks**: Preview dry-run diffs, migrate content (with `_awx_pre_migration_content` backup), and roll back per post if needed.
+7. **Replace `acf/` with `dgb/` Blocks**: Preview dry-run diffs, migrate content (with `_awx_pre_migration_content` backup, re-migrate-from-backup, and per-post rollback), coercing ACF repeaters (including nested and digit-suffixed names), `true_false` toggles to booleans, media objects, `post-select`, and `taxonomy-select` values.
+8. **Site-Wide Block Audit & Auto-Fix**: Audit all published `aw_gb_blocks` SFCs for migration issues, preview and apply auto-fixes with WordPress revisions and `_awx_pre_fix_sfc_backup` restore support, and surface manual/re-migration findings.
+
+## Regression Verification
+Run the standalone PHP CLI linter and regression suite after modifying plugin files:
+```bash
+php tests/run.php
+```
 
 ## Cleanup After Migration
 Once all pages are verified, **deactivate and delete `awesome-xp-migrator`**. Awesome XP core continues serving `awesome_core/tokens`, `aw_gb_blocks`, `/awx/v1/posts`, and `awx_migration_legacy_css`.
+
+## Changelog
+
+### 1.1.0
+- Fixed ACF repeater parsing for digit-suffixed repeater names (e.g. `block_1_0_icon`, `block_2_0_city`) and coexisting base/suffixed repeaters.
+- Coerced ACF `true_false` / DGB `toggle` values (`"1"`, `"0"`, `""`) to strict booleans at both top level and inside repeaters so Gutenberg saves no longer strip boolean attributes.
+- Fixed self-referential `template.data.*` reads inside `[arr.create set="template.data"]`, preserving extra shortcode attributes such as `the_content="true"`.
+- Fixed bare DGB media objects passed to `attachment_id="{...}"` (e.g. `[aw2.get attachment_url ...]`) and `[wp.attachment.image id="{...}"]`, while excluding scalar `*_id` controls with integer defaults, and quoted unquoted `<img src=[...]>` attributes.
+- Prevented and repaired double-`.url` / `.id` dereferences on locally constructed repeater arrays (`template.data.*` / `template.content.*`) with nesting-safe offset spans.
+- Protected locally populated `template.(data|content).<arr>` reader loops from being misclassified as `post-select` loops during rewriting and auditing.
+- Expanded `audit_dgb_sfc_detailed()` to detect self-referential `template.data`, duplicate `arr.create` keys, bare `attachment_id`, unquoted `<img src=[...]>`, local-array double dereferences, local-array key mismatches, thumbnail URLs passed as IDs, direct-output `php.*` helpers, `.dump/` debug calls, and fallback `awx-field-*` render templates.
+- Made `fix_dgb_sfc()` strictly idempotent by normalizing one wrapper indentation level inside `wp.wrapper_attributes`.
+- Updated Legacy CSS Wrapper to un-constrain `wp-block-monomyth-ae-content-layout:has(.container)` and `wp-block-monomyth-ae-archive-layout:has(.container)`, and to emit unlayered `.entry-content .font-size-*` overrides.
+- Added regression suite `tests/cases/08_v3_migration_regressions.php` and expanded `tests/cases/01_tokens_and_legacy_css.php`.
+
+### 1.0.0
+- Initial release with 8-step migration wizard, backup/restore, cache purge, delegated ACF service inlining, media hydration, and site-wide block auditor.
