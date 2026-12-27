@@ -1254,6 +1254,11 @@ class Migration_Blocks
                     $local_data_keys[$lk] = true;
                 }
             }
+            if (preg_match_all('/\b(?:o\.)?set\s*=\s*[\'"]template\.data\.([a-zA-Z0-9_-]+)/i', (string) $rewritten, $osm)) {
+                foreach ($osm[1] as $lk) {
+                    $local_data_keys[$lk] = true;
+                }
+            }
         }
 
         $rewritten = preg_replace_callback(
@@ -1436,6 +1441,12 @@ class Migration_Blocks
         $local_built_arrays = [];
         if (preg_match_all('/\[aw2\.set\b[^\]]*\b(?:main\s*=\s*)?[\'"]?(template\.(?:data|content)\.([a-zA-Z0-9_-]+))\.(?:\{[^}]+\}|\d+|new)(?=\.|\s|[\'"\/\]])/i', (string) $rewritten, $lbm)) {
             foreach ($lbm[1] as $arr_path) {
+                $local_built_arrays[] = $arr_path;
+                $non_ps_sources[] = $arr_path;
+            }
+        }
+        if (preg_match_all('/\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.([a-zA-Z0-9_-]+))\.(?:\{[^}]+\}|\d+|new)(?=\.|\s|[\'"\/\]])/i', (string) $rewritten, $lobm)) {
+            foreach ($lobm[1] as $arr_path) {
                 $local_built_arrays[] = $arr_path;
                 $non_ps_sources[] = $arr_path;
             }
@@ -1837,6 +1848,14 @@ class Migration_Blocks
                 }
             }
         }
+        if (preg_match_all('/\[(php\.(?:get_the_post_thumbnail_url|wp_get_attachment_url|wp_get_attachment_image_url|get_post_thumbnail_id)|aw2\.get)\b([^\]]*?)\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+)\.([a-zA-Z0-9_-]+)[\'"][^\]]*\]/i', $uncommented_for_local, $losm, PREG_SET_ORDER)) {
+            foreach ($losm as $los) {
+                $is_php_media = stripos($los[1], 'php.') === 0;
+                if ($is_php_media || preg_match('/\battachment_url\b|\.(?:url|id)(?=\s|$)/i', $los[2])) {
+                    $local_string_media_keys[$los[3]][$los[4]] = true;
+                }
+            }
+        }
 
         // Strip erroneous trailing `.url` / `.id` on loops over local arrays whose keys are already URL/ID strings
         if (!empty($local_string_media_keys)) {
@@ -1935,6 +1954,21 @@ class Migration_Blocks
                 PREG_OFFSET_CAPTURE
             );
         }
+
+        // Simplify verbose `[aw2.set main="X"][aw2.get Y /][/aw2.set]` wrappers into
+        // `[aw2.get Y o.set="X" /]` (avoiding captured trailing whitespace and mismatched `[/aw2.set]` tags).
+        $rewritten = (string) preg_replace_callback(
+            '/\[aw2\.set\b[^\]]*\b(?:main\s*=\s*)?([\'"])([^\'"]+)\1\s*\]\s*\[aw2\.get\s+([^\]]+?)\s*\/?\s*\]\s*\[\/aw2\.set\]/is',
+            static function ($m) {
+                $target = trim($m[2]);
+                $inner  = rtrim(trim($m[3]));
+                if (preg_match('/\b(?:o\.)?set\s*=/i', $inner) || strpos($inner, '[') !== false) {
+                    return $m[0];
+                }
+                return '[aw2.get ' . $inner . ' o.set="' . $target . '" /]';
+            },
+            (string) $rewritten
+        );
 
         $indented = preg_replace('/^/m', '  ', (string) $rewritten);
         return "<div [template.get wp.wrapper_attributes /]>\n{$indented}\n</div>";
@@ -3367,10 +3401,15 @@ SFC;
             }
         }
         // Also skip locally-built arrays (e.g. `template.data.blogs`, `template.content.slides`)
-        // whose keys are populated manually via `aw2.set` or `arr.create` rather than DGB post-select.
+        // whose keys are populated manually via `aw2.set`, `o.set=`, or `arr.create` rather than DGB post-select.
         if (preg_match_all('/\[aw2\.set\b[^\]]*\b(?:main\s*=\s*)?[\'"]?(template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+|new)(?=\.|\s|[\'"\/\]])/i', $render_clean, $albm)) {
             foreach ($albm[1] as $ab) {
                 $query_vars[] = $ab;
+            }
+        }
+        if (preg_match_all('/\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+|new)(?=\.|\s|[\'"\/\]])/i', $render_clean, $alobm)) {
+            foreach ($alobm[1] as $aob) {
+                $query_vars[] = $aob;
             }
         }
         if (preg_match_all('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.new[\'"]/i', $render_clean, $alcm)) {
@@ -3436,6 +3475,14 @@ SFC;
             foreach ($alsm as $ls) {
                 if (preg_match('/\battachment_url\b|\bwp_get_attachment_image_url\b|\bget_the_post_thumbnail_url\b|\bwp_get_attachment_url\b|\bget_post_thumbnail_id\b|\.(?:url|id)\s*\/?\]/i', $ls[3])) {
                     $audit_local_str_keys[$ls[1]][$ls[2]] = true;
+                }
+            }
+        }
+        if (preg_match_all('/\[(php\.(?:get_the_post_thumbnail_url|wp_get_attachment_url|wp_get_attachment_image_url|get_post_thumbnail_id)|aw2\.get)\b([^\]]*?)\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+)\.([a-zA-Z0-9_-]+)[\'"][^\]]*\]/i', $render_clean, $alosm, PREG_SET_ORDER)) {
+            foreach ($alosm as $alos) {
+                $is_php_media = stripos($alos[1], 'php.') === 0;
+                if ($is_php_media || preg_match('/\battachment_url\b|\.(?:url|id)(?=\s|$)/i', $alos[2])) {
+                    $audit_local_str_keys[$alos[3]][$alos[4]] = true;
                 }
             }
         }
@@ -3674,6 +3721,11 @@ SFC;
                 $written_local_keys[$wlk[1]][$wlk[2]] = true;
             }
         }
+        if (preg_match_all('/\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+)\.([a-zA-Z0-9_-]+)[\'"]/i', $render_clean, $wolkm, PREG_SET_ORDER)) {
+            foreach ($wolkm as $wolk) {
+                $written_local_keys[$wolk[1]][$wolk[2]] = true;
+            }
+        }
         if (!empty($written_local_keys) && preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is', $render_clean, $llm, PREG_SET_ORDER)) {
             foreach ($llm as $ll) {
                 $l_iter = $ll[1];
@@ -3753,6 +3805,26 @@ SFC;
                 'Verify its `service_handler` in the legacy site and regenerate/migrate the render template.',
                 false
             );
+        }
+
+        // 17. Verbose `[aw2.set main="X"][aw2.get Y /][/aw2.set]` wrappers (can be simplified to `[aw2.get Y o.set="X" /]`)
+        if (preg_match_all('/\[aw2\.set\b[^\]]*\b(?:main\s*=\s*)?([\'"])([^\'"]+)\1\s*\]\s*\[aw2\.get\s+([^\]]+?)\s*\/?\s*\]\s*\[\/aw2\.set\]/is', $render_clean, $vwm, PREG_SET_ORDER)) {
+            $vw_count = 0;
+            foreach ($vwm as $vw) {
+                $inner = rtrim(trim($vw[3]));
+                if (!preg_match('/\b(?:o\.)?set\s*=/i', $inner) && strpos($inner, '[') === false) {
+                    $vw_count++;
+                }
+            }
+            if ($vw_count > 0) {
+                $add_issue(
+                    'verbose_aw2_set_wrapper',
+                    'warning',
+                    "Contains {$vw_count} verbose `[aw2.set main=\"...\"][aw2.get ... /][/aw2.set]` wrapper(s) that capture whitespace and risk mismatched closing tags.",
+                    'Simplify each to `[aw2.get <source> o.set="<target>" /]`.',
+                    true
+                );
+            }
         }
 
         return $issues;

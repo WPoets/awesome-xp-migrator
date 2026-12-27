@@ -300,6 +300,51 @@ $manualIssuesSfc = <<<'SFC'
 [/templates.add]
 SFC;
 $manualCodes = array_column(Migration_Blocks::audit_dgb_sfc_detailed($manualIssuesSfc, 'combo-audit'), 'code');
-foreach (['duplicate_arr_create_key', 'direct_output_php_call', 'debug_dump_call', 'fallback_render_template', 'local_array_key_mismatch', 'thumbnail_url_passed_as_id'] as $expectedCode) {
+foreach (['duplicate_arr_create_key', 'direct_output_php_call', 'debug_dump_call', 'fallback_render_template', 'local_array_key_mismatch', 'thumbnail_url_passed_as_id', 'verbose_aw2_set_wrapper'] as $expectedCode) {
     awx_assert(in_array($expectedCode, $manualCodes, true), "Auditor must detect {$expectedCode}");
 }
+
+// 8. Verbose `[aw2.set main="X"][aw2.get Y /][/aw2.set]` simplifies to `[aw2.get Y o.set="X" /]`
+//    and all local-array tracking/audit checks recognize `o.set="template.(data|content).<arr>..."`.
+$verboseSetSfc = <<<'SFC'
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [arr.create set="template.data"][/arr.create]
+  [template.get content.block_1 o.set="template.block_1" /]
+  [loop.@item template.block_1]
+    [aw2.set main="template.data.block_1.{@item.counter}.icon"][aw2.get @item.item.icon.id /]        [/aw2.set]
+    [aw2.set main="template.data.block_1.{@item.counter}.label"][aw2.get @item.item.label /]        [/aw2.set]
+  [/loop.@item]
+  [loop.@b template.data.block_1]
+    <img src="[aw2.get @b.item.icon /]" />
+    <span>[aw2.get @b.item.label /]</span>
+  [/loop.@b]
+</div>
+[/templates.add]
+SFC;
+$vIssues = Migration_Blocks::audit_dgb_sfc_detailed($verboseSetSfc, 'contact-information');
+awx_assert_same(['verbose_aw2_set_wrapper'], array_column($vIssues, 'code'), 'Auditor must flag verbose_aw2_set_wrapper');
+$vFix = Migration_Blocks::fix_dgb_sfc($verboseSetSfc, 'contact-information');
+awx_assert_contains('[aw2.get @item.item.icon.id o.set="template.data.block_1.{@item.counter}.icon" /]', $vFix['fixed_sfc'], 'icon wrapper must simplify to aw2.get o.set');
+awx_assert_contains('[aw2.get @item.item.label o.set="template.data.block_1.{@item.counter}.label" /]', $vFix['fixed_sfc'], 'label wrapper must simplify to aw2.get o.set');
+awx_assert_not_contains('[aw2.set main=', $vFix['fixed_sfc'], 'No verbose aw2.set wrapper should remain');
+awx_assert_same([], $vFix['remaining_issues'], 'Simplified SFC must have 0 remaining issues');
+awx_assert(Migration_Blocks::fix_dgb_sfc($vFix['fixed_sfc'], 'contact-information')['changed'] === false, 'Simplified SFC fix must be idempotent');
+
+// `o.set` local-array tracking in auditor: catch key mismatch & double-deref written with o.set
+$osetAuditSfc = <<<'SFC'
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [aw2.get @c.item.title o.set="template.data.blogs.{@c.counter}.post_title" /]
+  [aw2.get @c.item.icon.url o.set="template.data.blogs.{@c.counter}.icon" /]
+  [loop.@items template.data.blogs]
+    <h3>[aw2.get @items.item.title /]</h3>
+    <img src="[aw2.get @items.item.icon.url /]" />
+  [/loop.@items]
+</div>
+[/templates.add]
+SFC;
+$osetCodes = array_column(Migration_Blocks::audit_dgb_sfc_detailed($osetAuditSfc, 'oset-audit'), 'code');
+awx_assert(in_array('local_array_key_mismatch', $osetCodes, true), 'Auditor must detect local_array_key_mismatch when populated via o.set');
+awx_assert(in_array('double_deref_local_array', $osetCodes, true), 'Auditor must detect double_deref_local_array when populated via o.set');
+

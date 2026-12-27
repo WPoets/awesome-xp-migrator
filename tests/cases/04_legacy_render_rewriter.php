@@ -42,8 +42,8 @@ awx_assert_not_contains('data.section_classes', $caseSfc, 'data.section_classes 
 awx_assert_not_contains('data="{template.data}"', $caseSfc, 'data={template.data} must rewrite to template.content');
 awx_assert_contains('data="{template.content}"', $caseSfc, 'data={template.content} expected');
 awx_assert_contains('p1="{@slide_items.item.id}"', $caseSfc, 'post-select loop must rewrite .ID -> .id');
-awx_assert_contains('[aw2.get @slide_items.item.url /]', $caseSfc, 'php.get_permalink must rewrite to @iter.item.url');
-awx_assert_contains('[aw2.get @slide_items.item.title /]', $caseSfc, '.post_title must rewrite to .title');
+awx_assert_contains('[aw2.get @slide_items.item.url o.set="template.content.slides.{@slide_items.counter}.url" /]', $caseSfc, 'php.get_permalink must rewrite to @iter.item.url with o.set');
+awx_assert_contains('[aw2.get @slide_items.item.title o.set="template.content.slides.{@slide_items.counter}.post_title" /]', $caseSfc, '.post_title must rewrite to .title with o.set');
 awx_assert_contains('[query.get_post post_id="{@slide_items.item.id}" o.set="do.@post" /]', $caseSfc, 'Must inject query.get_post');
 awx_assert_contains('[query.get_post_meta post_id="{@slide_items.item.id}" key="client_logo" o.set="do.@client_logo" /]', $caseSfc, 'Must inject query.get_post_meta');
 awx_assert_not_contains('--awx-space-block-padding', $caseSfc, 'Legacy-migrated SFC must omit 2rem block padding');
@@ -374,7 +374,7 @@ $bannerSfc = Migration_Blocks::generate_dgb_sfc(
 awx_assert_contains('[image][template.get content.image.url /][/image]', $bannerSfc, 'Media inside arr.create must unwrap .url even when return_format is omitted');
 awx_assert_contains('[php.get_the_post_thumbnail_url p1="{@item.item.id}" p2="full" /]', $bannerSfc, 'featured_image_url size=full in post-select loop must rewrite to php.get_the_post_thumbnail_url');
 awx_assert_contains('[php.get_post_thumbnail_id p1="{@item.item.id}" o.set="do.@featured_image_id" /]', $bannerSfc, 'featured_image_id in post-select loop must inject php.get_post_thumbnail_id');
-awx_assert_contains('[aw2.get @item.item.url /]', $bannerSfc, 'permalink in post-select loop must rewrite to .url');
+awx_assert_contains('[aw2.get @item.item.url o.set="template.data.client_logos.{@item.counter}.href" /]', $bannerSfc, 'permalink in post-select loop must rewrite to .url with o.set');
 awx_assert_not_contains('featured_image_url', $bannerSfc, 'Raw featured_image_url must not remain in post-select loop');
 awx_assert_same([], Migration_Blocks::audit_dgb_sfc($bannerSfc), 'Cleanly migrated banner SFC must produce 0 audit warnings');
 awx_assert_same([], Migration_Blocks::audit_dgb_sfc($offeringsSfc), 'Cleanly migrated offerings SFC must produce 0 audit warnings');

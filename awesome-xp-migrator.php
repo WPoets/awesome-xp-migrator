@@ -3,7 +3,7 @@
  * Plugin Name: Awesome XP Migrator
  * Plugin URI: https://www.awxdocs.com
  * Description: Checklist-driven migration wizard to migrate Awesome Enterprise WP sites (site-skin tokens, legacy CSS wrapper, ACF blocks, and page content) to Awesome XP. Safe to deactivate and delete once migration is complete.
- * Version: 1.1.0
+ * Version: 1.1.1
  * Author: WPoets Team
  * Author URI: https://www.wpoets.com
  * License: GPLv3 or Later
@@ -14,7 +14,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AWX_MIGRATOR_VERSION', '1.1.0');
+define('AWX_MIGRATOR_VERSION', '1.1.1');
 define('AWX_MIGRATOR_PATH', __DIR__);
 
 add_action('plugins_loaded', function () {

@@ -28,6 +28,12 @@ Once all pages are verified, **deactivate and delete `awesome-xp-migrator`**. Aw
 
 ## Changelog
 
+### 1.1.1
+- Automatically simplified verbose `[aw2.set main="X"][aw2.get Y /][/aw2.set]` wrappers into `[aw2.get Y o.set="X" /]` during migration and Step 8 auto-fix (avoiding captured trailing whitespace and reducing mismatched closing tag risk).
+- Updated all 6 local-array tracking and audit checks to recognize `o.set="template.(data|content).<arr>..."` and `set=` alongside `[aw2.set main="..."]`.
+- Added `verbose_aw2_set_wrapper` auto-fixable check to `audit_dgb_sfc_detailed()`.
+- Updated `tests/cases/04_legacy_render_rewriter.php` and expanded `tests/cases/08_v3_migration_regressions.php`.
+
 ### 1.1.0
 - Fixed ACF repeater parsing for digit-suffixed repeater names (e.g. `block_1_0_icon`, `block_2_0_city`) and coexisting base/suffixed repeaters.
 - Coerced ACF `true_false` / DGB `toggle` values (`"1"`, `"0"`, `""`) to strict booleans at both top level and inside repeaters so Gutenberg saves no longer strip boolean attributes.
