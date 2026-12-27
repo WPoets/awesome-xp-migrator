@@ -461,6 +461,41 @@ class Migration_Blocks
             return false;
         };
 
+        // Match `<repeater>_<row_index>_<sub_key>` while supporting repeater names ending in `_<digits>`
+        // (e.g. `block_1_0_icon` -> `block_1`, row `0`, `icon`) AND nested repeaters
+        // (e.g. `parent_tabs_0_child_tabs_1_name` -> `parent_tabs`, row `0`, `child_tabs_1_name`).
+        // Uses a positive lookahead so overlapping `_1_0_` tokens are ALL considered.
+        $match_repeater_row = function (string $key) use ($is_repeater_prefix): ?array {
+            if (!preg_match_all('/(?=(_(\d+)_))/', $key, $matches, PREG_OFFSET_CAPTURE)) {
+                return null;
+            }
+            $candidates = [];
+            foreach ($matches[1] as $i => $full_hit) {
+                $offset = (int) $full_hit[1];
+                $token_len = strlen($full_hit[0]);
+                $prefix = substr($key, 0, $offset);
+                $idx = (string) $matches[2][$i][0];
+                $sub = substr($key, $offset + $token_len);
+                if ($prefix === '' || $sub === '') {
+                    continue;
+                }
+                if ($is_repeater_prefix($prefix)) {
+                    $candidates[] = ['rep' => $prefix, 'idx' => (int) $idx, 'sub' => $sub];
+                }
+            }
+            if (empty($candidates)) {
+                return null;
+            }
+            // Prefer the leftmost valid split whose subkey does not begin with `<digits>_`
+            // (so if both `block` and `block_1` exist, `block_1_0_icon` resolves to `block_1[0][icon]`).
+            foreach ($candidates as $cand) {
+                if (preg_match('/^\d+_/', $cand['sub']) !== 1) {
+                    return $cand;
+                }
+            }
+            return $candidates[0];
+        };
+
         // First pass: extract top-level companion `_fieldname => field_xxx` pairs (skip repeater-row keys)
         foreach ($data as $k => $v) {
             if (is_string($k) && strpos($k, '_') === 0 && is_string($v) && self::is_acf_field_key($v)) {
@@ -468,7 +503,7 @@ class Migration_Blocks
                 if ($clean_name === '') {
                     continue;
                 }
-                if (preg_match('/^([a-zA-Z0-9_-]+?)_(\d+)_([a-zA-Z0-9_-]+)$/', $clean_name, $rm) && $is_repeater_prefix($rm[1])) {
+                if ($match_repeater_row($clean_name) !== null) {
                     continue;
                 }
                 $field_keys[$clean_name] = $v;
@@ -499,11 +534,12 @@ class Migration_Blocks
             $is_meta_underscore = strpos($k, '_') === 0;
             $check_k = $is_meta_underscore ? substr($k, 1) : $k;
 
-            // Detect ACF repeater pattern (supports underscores in repeater name and nested repeaters)
-            if (preg_match('/^([a-zA-Z0-9_-]+?)_(\d+)_([a-zA-Z0-9_-]+)$/', $check_k, $m) && $is_repeater_prefix($m[1])) {
-                $rep = $resolve_key($m[1]);
-                $idx = (int) $m[2];
-                $sub_key = ($is_meta_underscore ? '_' : '') . $m[3];
+            // Detect ACF repeater pattern (supports underscores, digit-suffixed names, and nested repeaters)
+            $rep_match = $match_repeater_row($check_k);
+            if ($rep_match !== null) {
+                $rep = $resolve_key($rep_match['rep']);
+                $idx = $rep_match['idx'];
+                $sub_key = ($is_meta_underscore ? '_' : '') . $rep_match['sub'];
                 $raw_repeater_rows[$rep][$idx][$sub_key] = $v;
                 continue;
             }
@@ -1221,11 +1257,16 @@ class Migration_Blocks
         }
 
         $rewritten = preg_replace_callback(
-            '/\[template\.data\.([a-zA-Z0-9_-]+)(\.[a-zA-Z0-9_-]+)?\s*(\/?)\]/',
+            '/\[template\.data\.([a-zA-Z0-9_-]+)(\.[a-zA-Z0-9_-]+)?(\s+[^\]]*?)?(\/?)\]/',
             function ($m) use ($resolve_attr, $has_local_template_data, $arr_create_spans, $local_data_keys) {
                 $offset = (int) $m[0][1];
                 $field  = (string) $m[1][0];
                 $sub    = isset($m[2][0]) ? (string) $m[2][0] : '';
+                $extra  = isset($m[3][0]) ? rtrim((string) $m[3][0]) : '';
+                // Avoid double-wrapping closing brackets when extra attributes already end with `/`
+                if ($extra !== '' && substr($extra, -1) === '/') {
+                    $extra = rtrim(substr($extra, 0, -1));
+                }
                 if ($has_local_template_data && isset($local_data_keys[$field])) {
                     $inside_arr_create = false;
                     foreach ($arr_create_spans as [$s, $e]) {
@@ -1235,11 +1276,11 @@ class Migration_Blocks
                         }
                     }
                     if (!$inside_arr_create) {
-                        return '[template.get data.' . $field . $sub . ' /]';
+                        return '[template.get data.' . $field . $sub . $extra . ' /]';
                     }
                 }
                 $attr = $resolve_attr($field);
-                return '[template.get ' . $attr . $sub . ' /]';
+                return '[template.get ' . $attr . $sub . $extra . ' /]';
             },
             (string) $rewritten,
             -1,
@@ -1299,6 +1340,31 @@ class Migration_Blocks
                 (string) $rewritten
             );
             $rewritten = preg_replace('/\[template\.get\s+data\s*\/?\]/i', '[template.get content /]', (string) $rewritten);
+        } else {
+            // Inside `[arr.create set="template.data"]...[/arr.create]`, `template.data` is STILL being
+            // constructed — any read of `template.data.<field>` or `[template.get data.<field>]` inside
+            // that block MUST read from DGB `content.<field>` / `style.<field>` instead of itself.
+            $rewritten = preg_replace_callback(
+                '/(\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"]template\.data[\'"][^\]]*\])(.*?)(\[\/arr\.create\])/is',
+                function ($am) use ($resolve_attr) {
+                    $inner = preg_replace_callback(
+                        '/\[template\.get\s+data\.([a-zA-Z0-9_-]+)([^\]]*?)\/?\]/i',
+                        function ($m) use ($resolve_attr) {
+                            return '[template.get ' . $resolve_attr($m[1]) . $m[2] . ' /]';
+                        },
+                        $am[2]
+                    );
+                    $inner = preg_replace_callback(
+                        '/\btemplate\.data\.([a-zA-Z0-9_-]+)/',
+                        function ($m) use ($resolve_attr) {
+                            return 'template.' . $resolve_attr($m[1]);
+                        },
+                        (string) $inner
+                    );
+                    return $am[1] . $inner . $am[3];
+                },
+                (string) $rewritten
+            );
         }
 
         // Collect known post-select sources and query-result variables so we ONLY rewrite
@@ -1363,6 +1429,25 @@ class Migration_Blocks
                 $query_result_vars[] = $qv;
             }
         }
+
+        // Track locally-built array paths (e.g. `template.data.blogs`, `template.content.slides`,
+        // `template.data.tab`, `template.content.items`) so reader loops over those custom arrays
+        // are NEVER misclassified as DGB `post-select` loops.
+        $local_built_arrays = [];
+        if (preg_match_all('/\[aw2\.set\b[^\]]*\b(?:main\s*=\s*)?[\'"]?(template\.(?:data|content)\.([a-zA-Z0-9_-]+))\.(?:\{[^}]+\}|\d+|new)(?=\.|\s|[\'"\/\]])/i', (string) $rewritten, $lbm)) {
+            foreach ($lbm[1] as $arr_path) {
+                $local_built_arrays[] = $arr_path;
+                $non_ps_sources[] = $arr_path;
+            }
+        }
+        if (preg_match_all('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.([a-zA-Z0-9_-]+))\.new[\'"]/i', (string) $rewritten, $lcm)) {
+            foreach ($lcm[1] as $arr_path) {
+                $local_built_arrays[] = $arr_path;
+                $non_ps_sources[] = $arr_path;
+            }
+        }
+        $local_built_arrays = array_values(array_unique($local_built_arrays));
+        $non_ps_sources = array_values(array_unique($non_ps_sources));
 
         // Rewrite post-select (and taxonomy-select) loops to use DGB's {id, title, url} / {id, name, slug}
         // plus query.get_post / query.get_post_meta / get_the_post_thumbnail_url / get_post_thumbnail_id.
@@ -1583,12 +1668,55 @@ class Migration_Blocks
                 '/(\[php\.wp_get_attachment_[a-z0-9_]+\b[^\]]*?\bp1=[\'"]\{\{?)([^\}]+?)(\}\}?[\'"][^\]]*\])/i',
                 function ($m) use ($media_all_names) {
                     $path = trim($m[2]);
+                    if (preg_match('/\.(?:id|url)$/i', $path) || strpos($path, 'do.@') === 0) {
+                        return $m[0];
+                    }
                     $leaf = preg_replace('/^.*\./', '', $path);
                     if (!isset($media_all_names[$leaf])) {
                         return $m[0];
                     }
                     return $m[1] . $path . '.id' . $m[3];
                 },
+                (string) $rewritten
+            );
+
+            // Rewrite `attachment_id="{<media_path>}"` (e.g. `[aw2.get attachment_url attachment_id="{...}"]`)
+            // and `[wp.attachment.image id="{<media_path>}"]` -> append `.id` for DGB `{id, url, alt}` media objects.
+            $rewritten = preg_replace_callback(
+                '/(\battachment_id=[\'"]\{\{?(?:aw2\.get\s+)?)([^\}]+?)(\}\}?[\'"])/i',
+                function ($m) use ($media_all_names) {
+                    $path = trim($m[2]);
+                    if (preg_match('/\.(?:id|url)$/i', $path) || strpos($path, 'do.@') === 0) {
+                        return $m[0];
+                    }
+                    $leaf = preg_replace('/^.*\./', '', $path);
+                    if (!isset($media_all_names[$leaf])) {
+                        return $m[0];
+                    }
+                    return $m[1] . $path . '.id' . $m[3];
+                },
+                (string) $rewritten
+            );
+            $rewritten = preg_replace_callback(
+                '/(\[wp\.attachment\.image\b[^\]]*?\bid=[\'"]\{\{?(?:aw2\.get\s+)?)([^\}]+?)(\}\}?[\'"][^\]]*\])/i',
+                function ($m) use ($media_all_names) {
+                    $path = trim($m[2]);
+                    if (preg_match('/\.(?:id|url)$/i', $path) || strpos($path, 'do.@') === 0) {
+                        return $m[0];
+                    }
+                    $leaf = preg_replace('/^.*\./', '', $path);
+                    if (!isset($media_all_names[$leaf])) {
+                        return $m[0];
+                    }
+                    return $m[1] . $path . '.id' . $m[3];
+                },
+                (string) $rewritten
+            );
+
+            // Quote unquoted `<img src=[...]>` attributes so empty URLs emit `src=""` instead of eating the next attribute (e.g. `width="100"`).
+            $rewritten = preg_replace_callback(
+                '/(<img\b[^>]*?\bsrc=)(\[[^\]]+\])/i',
+                static fn($m) => $m[1] . '"' . $m[2] . '"',
                 (string) $rewritten
             );
 
@@ -1674,6 +1802,65 @@ class Migration_Blocks
                 },
                 (string) $rewritten
             );
+        } else {
+            $rewritten = preg_replace_callback(
+                '/(<img\b[^>]*?\bsrc=)(\[[^\]]+\])/i',
+                static fn($m) => $m[1] . '"' . $m[2] . '"',
+                (string) $rewritten
+            );
+        }
+
+        // Track keys written as URL/ID strings inside local `[arr.create set="template.(data|content).<arr>.new"]`
+        // (and `[aw2.set main="template.(data|content).<arr>.{...}.<key>"]`) so later loops reading those
+        // arrays do NOT double-append `.url` / `.id` (e.g. `drupal-whychhose`, `drupal-timeline-block`).
+        $local_string_media_keys = [];
+        $uncommented_for_local = (string) preg_replace('/\/\/\*.*?\*\/\/|\/\/\*\*.*?\*\*\/\//s', '', (string) $rewritten);
+        if (preg_match_all('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.new[\'"][^\]]*\](.*?)\[\/arr\.create\]/is', $uncommented_for_local, $lam, PREG_SET_ORDER)) {
+            foreach ($lam as $la) {
+                $arr_path = $la[1];
+                $la_body  = $la[2];
+                if (preg_match_all('/\[([a-zA-Z0-9_-]+)\]((?:(?!\[\/\1\]).)*)\[\/\1\]/is', $la_body, $km, PREG_SET_ORDER)) {
+                    foreach ($km as $kv) {
+                        $sub_k = $kv[1];
+                        $sub_v = $kv[2];
+                        if (preg_match('/\battachment_url\b|\bwp_get_attachment_image_url\b|\bget_the_post_thumbnail_url\b|\bwp_get_attachment_url\b|\bget_post_thumbnail_id\b|\.(?:url|id)\s*\/?\]/i', $sub_v)) {
+                            $local_string_media_keys[$arr_path][$sub_k] = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (preg_match_all('/\[aw2\.set\b[^\]]*\bmain\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+)\.([a-zA-Z0-9_-]+)[\'"][^\]]*\](.*?)\[\/aw2\.set\]/is', $uncommented_for_local, $lsm, PREG_SET_ORDER)) {
+            foreach ($lsm as $ls) {
+                if (preg_match('/\battachment_url\b|\bwp_get_attachment_image_url\b|\bget_the_post_thumbnail_url\b|\bwp_get_attachment_url\b|\bget_post_thumbnail_id\b|\.(?:url|id)\s*\/?\]/i', $ls[3])) {
+                    $local_string_media_keys[$ls[1]][$ls[2]] = true;
+                }
+            }
+        }
+
+        // Strip erroneous trailing `.url` / `.id` on loops over local arrays whose keys are already URL/ID strings
+        if (!empty($local_string_media_keys)) {
+            $rewritten = (string) preg_replace_callback(
+                '/(\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\])(.*?)(\[\/loop\.@\2\])/is',
+                function ($lm) use ($local_string_media_keys) {
+                    $iter = $lm[2];
+                    $src  = trim($lm[3]);
+                    $body = $lm[4];
+                    if (!isset($local_string_media_keys[$src])) {
+                        return $lm[0];
+                    }
+                    $str_keys = array_keys($local_string_media_keys[$src]);
+                    foreach ($str_keys as $sk) {
+                        $body = (string) preg_replace(
+                            '/(@' . preg_quote($iter, '/') . '\.item\.' . preg_quote($sk, '/') . ')\.(?:url|id)\b/',
+                            '$1',
+                            $body
+                        );
+                    }
+                    return $lm[1] . $body . $lm[5];
+                },
+                (string) $rewritten
+            );
         }
 
         if (!empty($media_formats)) {
@@ -1692,27 +1879,60 @@ class Migration_Blocks
                 },
                 (string) $rewritten
             );
-            $rewritten = preg_replace_callback(
-                '/(\[aw2\.get\s+@[a-zA-Z0-9_-]+\.item\.)([a-zA-Z0-9_-]+)(\s*\/?\s*\]|\s+[^\]]*\])/i',
-                function ($m) use ($media_formats) {
-                    $field = $m[2];
-                    if (!isset($media_formats[$field])) {
-                        return $m[0];
+            // Build character-offset skip spans for loops over locally-built string-media arrays
+            // so nested loops (e.g. parent_tabs -> child_tabs) still unwrap properly.
+            $skip_iter_spans = [];
+            if (!empty($local_string_media_keys) && preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is', (string) $rewritten, $slm, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                foreach ($slm as $sl) {
+                    $s_iter = $sl[1][0];
+                    $s_src  = trim($sl[2][0]);
+                    if (isset($local_string_media_keys[$s_src])) {
+                        $s_start = (int) $sl[0][1];
+                        $s_end   = $s_start + strlen($sl[0][0]);
+                        $skip_iter_spans[] = [$s_iter, $s_start, $s_end, $local_string_media_keys[$s_src]];
                     }
-                    return $m[1] . $field . '.' . $media_formats[$field] . $m[3];
+                }
+            }
+            $should_skip_iter_field = static function (string $iter, string $field, int $offset) use ($skip_iter_spans): bool {
+                foreach ($skip_iter_spans as [$s_iter, $s_start, $s_end, $s_keys]) {
+                    if ($iter === $s_iter && isset($s_keys[$field]) && $offset >= $s_start && $offset <= $s_end) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            $rewritten = (string) preg_replace_callback(
+                '/(\[aw2\.get\s+@([a-zA-Z0-9_-]+)\.item\.)([a-zA-Z0-9_-]+)(\s*\/?\s*\]|\s+[^\]]*\])/i',
+                function ($m) use ($media_formats, $should_skip_iter_field) {
+                    $iter   = (string) $m[2][0];
+                    $field  = (string) $m[3][0];
+                    $offset = (int) $m[0][1];
+                    if (!isset($media_formats[$field]) || $should_skip_iter_field($iter, $field, $offset)) {
+                        return $m[0][0];
+                    }
+                    return $m[1][0] . $field . '.' . $media_formats[$field] . $m[4][0];
                 },
-                (string) $rewritten
+                (string) $rewritten,
+                -1,
+                $unused_cnt1,
+                PREG_OFFSET_CAPTURE
             );
-            $rewritten = preg_replace_callback(
-                '/(\{\{?(?:aw2\.get\s+)?@[a-zA-Z0-9_-]+\.item\.)([a-zA-Z0-9_-]+)(\s*\}\}?)/i',
-                function ($m) use ($media_formats) {
-                    $field = $m[2];
-                    if (!isset($media_formats[$field])) {
-                        return $m[0];
+            $rewritten = (string) preg_replace_callback(
+                '/(\{\{?(?:aw2\.get\s+)?@([a-zA-Z0-9_-]+)\.item\.)([a-zA-Z0-9_-]+)(\s*\}\}?)/i',
+                function ($m) use ($media_formats, $should_skip_iter_field) {
+                    $iter   = (string) $m[2][0];
+                    $field  = (string) $m[3][0];
+                    $offset = (int) $m[0][1];
+                    if (!isset($media_formats[$field]) || $should_skip_iter_field($iter, $field, $offset)) {
+                        return $m[0][0];
                     }
-                    return $m[1] . $field . '.' . $media_formats[$field] . $m[3];
+                    return $m[1][0] . $field . '.' . $media_formats[$field] . $m[4][0];
                 },
-                (string) $rewritten
+                (string) $rewritten,
+                -1,
+                $unused_cnt2,
+                PREG_OFFSET_CAPTURE
             );
         }
 
@@ -2498,7 +2718,24 @@ SFC;
     }
 
     /**
-     * Recursively hydrate `image`, `file`, `post-select`, `taxonomy-select`, and nested
+     * Coerce an ACF `true_false` / DGB `toggle` value ("1", "0", "", true, false) to a strict PHP bool.
+     *
+     * @param mixed $val
+     */
+    private static function coerce_toggle_bool($val): bool
+    {
+        if (is_bool($val)) {
+            return $val;
+        }
+        if (is_numeric($val)) {
+            return ((float) $val) !== 0.0;
+        }
+        $str = strtolower(trim((string) $val));
+        return in_array($str, ['1', 'true', 'yes', 'on'], true);
+    }
+
+    /**
+     * Recursively hydrate `image`, `file`, `post-select`, `taxonomy-select`, `toggle`, and nested
      * `row_repeater` fields inside repeater rows.
      */
     private static function hydrate_repeater_rows(
@@ -2546,6 +2783,8 @@ SFC;
                 } elseif ($sf_type === 'taxonomy-select') {
                     $tax = (string) ($sf_dgb['taxonomy'] ?? ($sf_acf['taxonomy'] ?? ''));
                     $row[$sub_key] = self::hydrate_taxonomy_select_value($sub_val, $tax);
+                } elseif ($sf_type === 'toggle' || ($sf_acf && ($sf_acf['type'] ?? '') === 'true_false')) {
+                    $row[$sub_key] = self::coerce_toggle_bool($sub_val);
                 }
             }
             $out[] = $row;
@@ -2637,6 +2876,11 @@ SFC;
                 || (!$dgb_ctrl && !$acf_meta && in_array(self::map_acf_type_to_dgb('', (string) $old_key), ['image', 'file'], true))
             );
 
+            $is_toggle = !$is_post_select && !$is_taxonomy_select && !$is_repeater && !$is_media && (
+                ($dgb_ctrl && ($dgb_ctrl['type'] ?? '') === 'toggle')
+                || ($acf_meta && ($acf_meta['type'] ?? '') === 'true_false')
+            );
+
             if ($is_post_select || $is_taxonomy_select) {
                 if ($is_post_select) {
                     $is_multi = is_array($val)
@@ -2664,6 +2908,8 @@ SFC;
                     : [];
             } elseif ($is_media) {
                 $attrs[$target] = self::hydrate_dgb_media_item($val);
+            } elseif ($is_toggle) {
+                $attrs[$target] = self::coerce_toggle_bool($val);
             } else {
                 $attrs[$target] = $val;
             }
@@ -3003,11 +3249,19 @@ SFC;
             $collect_media_ctrl = function (array $def) use (&$collect_media_ctrl, &$media_names, &$media_attrs): void {
                 $t = (string) ($def['type'] ?? '');
                 if (in_array($t, ['image', 'file'], true)) {
-                    if (!empty($def['name'])) {
-                        $media_names[(string) $def['name']] = true;
-                    }
-                    if (!empty($def['attr_name'])) {
-                        $media_attrs[(string) $def['attr_name']] = true;
+                    $ctrl_name = (string) ($def['name'] ?? '');
+                    // Scalar attachment ID controls (e.g. core `awx-*` / `wpoets-*` blocks with `name: "image_id"`, `default: 0`)
+                    // store an integer ID rather than a DGB `{id, url, alt}` media object.
+                    $is_scalar_id_ctrl = ($ctrl_name !== '' && preg_match('/_id$/i', $ctrl_name) === 1)
+                        && array_key_exists('default', $def)
+                        && is_int($def['default']);
+                    if (!$is_scalar_id_ctrl) {
+                        if ($ctrl_name !== '') {
+                            $media_names[$ctrl_name] = true;
+                        }
+                        if (!empty($def['attr_name'])) {
+                            $media_attrs[(string) $def['attr_name']] = true;
+                        }
                     }
                 }
                 if (!empty($def['repeater_fields']) && is_array($def['repeater_fields'])) {
@@ -3112,6 +3366,19 @@ SFC;
                 $query_vars[] = $qv;
             }
         }
+        // Also skip locally-built arrays (e.g. `template.data.blogs`, `template.content.slides`)
+        // whose keys are populated manually via `aw2.set` or `arr.create` rather than DGB post-select.
+        if (preg_match_all('/\[aw2\.set\b[^\]]*\b(?:main\s*=\s*)?[\'"]?(template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+|new)(?=\.|\s|[\'"\/\]])/i', $render_clean, $albm)) {
+            foreach ($albm[1] as $ab) {
+                $query_vars[] = $ab;
+            }
+        }
+        if (preg_match_all('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.new[\'"]/i', $render_clean, $alcm)) {
+            foreach ($alcm[1] as $ac) {
+                $query_vars[] = $ac;
+            }
+        }
+        $query_vars = array_values(array_unique($query_vars));
         if (preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is', $render_clean, $lm, PREG_SET_ORDER)) {
             foreach ($lm as $loop) {
                 $iter = $loop[1];
@@ -3151,6 +3418,38 @@ SFC;
             }
         }
 
+        // Build local string-media key map early so `bare_media_src` never falsely flags
+        // local arrays whose icon/image keys are already flattened URL strings (e.g. `drupal-whychhose`, `drupal-timeline-block`).
+        $audit_local_str_keys = [];
+        if (preg_match_all('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.new[\'"][^\]]*\](.*?)\[\/arr\.create\]/is', $render_clean, $alam, PREG_SET_ORDER)) {
+            foreach ($alam as $la) {
+                if (preg_match_all('/\[([a-zA-Z0-9_-]+)\]((?:(?!\[\/\1\]).)*)\[\/\1\]/is', $la[2], $km, PREG_SET_ORDER)) {
+                    foreach ($km as $kv) {
+                        if (preg_match('/\battachment_url\b|\bwp_get_attachment_image_url\b|\bget_the_post_thumbnail_url\b|\bwp_get_attachment_url\b|\bget_post_thumbnail_id\b|\.(?:url|id)\s*\/?\]/i', $kv[2])) {
+                            $audit_local_str_keys[$la[1]][$kv[1]] = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (preg_match_all('/\[aw2\.set\b[^\]]*\bmain\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+)\.([a-zA-Z0-9_-]+)[\'"][^\]]*\](.*?)\[\/aw2\.set\]/is', $render_clean, $alsm, PREG_SET_ORDER)) {
+            foreach ($alsm as $ls) {
+                if (preg_match('/\battachment_url\b|\bwp_get_attachment_image_url\b|\bget_the_post_thumbnail_url\b|\bwp_get_attachment_url\b|\bget_post_thumbnail_id\b|\.(?:url|id)\s*\/?\]/i', $ls[3])) {
+                    $audit_local_str_keys[$ls[1]][$ls[2]] = true;
+                }
+            }
+        }
+        $audit_skip_spans = [];
+        if (!empty($audit_local_str_keys) && preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is', $render_clean, $aslm, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($aslm as $asl) {
+                $as_src = trim($asl[2][0]);
+                if (isset($audit_local_str_keys[$as_src])) {
+                    $as_start = (int) $asl[0][1];
+                    $audit_skip_spans[] = [$asl[1][0], $as_start, $as_start + strlen($asl[0][0]), $audit_local_str_keys[$as_src]];
+                }
+            }
+        }
+
         // 7. Bare media objects passed to image_url=/media_url=, wp_get_attachment_*, src=, or [arr.create set="template.data"]
         if (!empty($media_names)) {
             $media_alt = implode('|', array_map(fn($n) => preg_quote($n, '/'), array_keys($media_names)));
@@ -3172,14 +3471,28 @@ SFC;
                     true
                 );
             }
-            if (preg_match('/\bsrc=[\'"]\[aw2\.get\s+@[a-zA-Z0-9_-]+\.item\.(' . $media_alt . ')\s*\/?\][\'"]/i', $render_clean, $sm)) {
-                $add_issue(
-                    'bare_media_src',
-                    'warning',
-                    "Media field `{$sm[1]}` in `src=` outputs raw `{id, url, alt}` array without `.url`.",
-                    "Use `@iter.item.{$sm[1]}.url` inside `src=\"...\"`.",
-                    true
-                );
+            if (preg_match_all('/\bsrc=[\'"]\[aw2\.get\s+@([a-zA-Z0-9_-]+)\.item\.(' . $media_alt . ')\s*\/?\][\'"]/i', $render_clean, $sms, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                foreach ($sms as $sm) {
+                    $sm_iter = (string) $sm[1][0];
+                    $sm_field = (string) $sm[2][0];
+                    $sm_off = (int) $sm[0][1];
+                    $in_local_str = false;
+                    foreach ($audit_skip_spans as [$si, $ss, $se, $sks]) {
+                        if ($sm_iter === $si && isset($sks[$sm_field]) && $sm_off >= $ss && $sm_off <= $se) {
+                            $in_local_str = true;
+                            break;
+                        }
+                    }
+                    if (!$in_local_str) {
+                        $add_issue(
+                            'bare_media_src',
+                            'warning',
+                            "Media field `{$sm_field}` in `src=` outputs raw `{id, url, alt}` array without `.url`.",
+                            "Use `@iter.item.{$sm_field}.url` inside `src=\"...\"`.",
+                            true
+                        );
+                    }
+                }
             }
         }
         if (!empty($media_attrs)) {
@@ -3238,6 +3551,207 @@ SFC;
                 'Legacy `[php.attachment_url_to_postid]` call on DGB media object.',
                 'Rewrite to `[aw2.get <path>.id o.set="..." /]` since DGB media objects already store `id`.',
                 true
+            );
+        }
+
+        // 9. Self-referential `template.data.*` / `[template.get data.*]` inside `[arr.create set="template.data"]`
+        if (preg_match_all('/\[arr\.create\b[^\]]*\b(?:o\.)?set\s*=\s*[\'"]template\.data[\'"][^\]]*\](.*?)\[\/arr\.create\]/is', $render_clean, $srm, PREG_SET_ORDER)) {
+            foreach ($srm as $sr) {
+                $inner = $sr[1];
+                if (preg_match_all('/\btemplate\.data\.([a-zA-Z0-9_-]+)|\[template\.get\s+data\.([a-zA-Z0-9_-]+)/i', $inner, $refs, PREG_SET_ORDER)) {
+                    $ref_names = [];
+                    foreach ($refs as $rf) {
+                        $rn = $rf[1] !== '' ? $rf[1] : ($rf[2] ?? '');
+                        if ($rn !== '') {
+                            $ref_names[$rn] = true;
+                        }
+                    }
+                    if (!empty($ref_names)) {
+                        $list = implode(', ', array_keys($ref_names));
+                        $add_issue(
+                            'self_ref_template_data',
+                            'error',
+                            "Self-referential read inside `[arr.create set=\"template.data\"]` for field(s): {$list} (always empty while building `template.data`).",
+                            'Rewrite `template.data.<field>` / `[template.get data.<field>]` inside `[arr.create set="template.data"]` to `content.<field>` (and unwrap `.id`/`.url` for media).',
+                            true
+                        );
+                    }
+                }
+                // Duplicate [key]...[/key] entries inside `[arr.create set="template.data"]`
+                if (preg_match_all('/\[([a-zA-Z0-9_-]+)\](?:(?!\[\/\1\]).)*\[\/\1\]/is', $inner, $dkm)) {
+                    $counts = array_count_values($dkm[1]);
+                    foreach ($counts as $dk => $cnt) {
+                        if ($cnt > 1) {
+                            $add_issue(
+                                'duplicate_arr_create_key',
+                                'warning',
+                                "Duplicate key `[{$dk}]` ({$cnt}x) inside `[arr.create set=\"template.data\"]`.",
+                                "Remove the duplicate `[{$dk}]...[/{$dk}]` entry.",
+                                false
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10. Bare DGB media objects passed to `attachment_id="{...}"` (e.g. `[aw2.get attachment_url ...]`)
+        //     or `[wp.attachment.image id="{...}"]`
+        if (!empty($media_names)) {
+            $media_alt = implode('|', array_map(fn($n) => preg_quote($n, '/'), array_keys($media_names)));
+            if (preg_match_all('/\battachment_id=[\'"]\{\{?(?:aw2\.get\s+)?([^\}]+?\.(' . $media_alt . '))\s*\}\}?[\'"]/i', $render_clean, $aidm, PREG_SET_ORDER)) {
+                foreach ($aidm as $hit) {
+                    $path = trim($hit[1]);
+                    if (strpos($path, 'do.@') === 0) {
+                        continue;
+                    }
+                    $add_issue(
+                        'bare_media_attachment_id',
+                        'error',
+                        "Media field `{$path}` passed to `attachment_id=` without `.id` (passes full `{id, url, alt}` array).",
+                        "Append `.id` to `{$path}` inside `attachment_id=\"{...}\"`.",
+                        true
+                    );
+                }
+            }
+            if (preg_match_all('/\[wp\.attachment\.image\b[^\]]*?\bid=[\'"]\{\{?(?:aw2\.get\s+)?([^\}]+?\.(' . $media_alt . '))\s*\}\}?[\'"][^\]]*\]/i', $render_clean, $widm, PREG_SET_ORDER)) {
+                foreach ($widm as $hit) {
+                    $path = trim($hit[1]);
+                    if (strpos($path, 'do.@') === 0) {
+                        continue;
+                    }
+                    $add_issue(
+                        'bare_media_attachment_id',
+                        'error',
+                        "Media field `{$path}` passed to `[wp.attachment.image id=...]` without `.id`.",
+                        "Append `.id` to `{$path}` inside `id=\"{...}\"`.",
+                        true
+                    );
+                }
+            }
+        }
+
+        // 11. Unquoted `<img src=[...]>` (empty URL swallows the next attribute, e.g. `width="100"`)
+        if (preg_match('/<img\b[^>]*?\bsrc=\[[^\]]+\]/i', $render_clean)) {
+            $add_issue(
+                'unquoted_img_src',
+                'warning',
+                'Unquoted `<img src=[...]>` attribute (an empty URL causes the browser to parse the next attribute as the image URL).',
+                'Wrap the shortcode in quotes: `<img src="[...]" ...>`.',
+                true
+            );
+        }
+
+        // 12. Double-dereference on local arrays whose keys are already URL/ID strings
+        //     (e.g. `drupal-whychhose`, `drupal-timeline-block`)
+        if (!empty($audit_local_str_keys) && preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is', $render_clean, $dlm, PREG_SET_ORDER)) {
+            foreach ($dlm as $dl) {
+                $d_iter = $dl[1];
+                $d_src  = trim($dl[2]);
+                $d_body = $dl[3];
+                if (!isset($audit_local_str_keys[$d_src])) {
+                    continue;
+                }
+                foreach (array_keys($audit_local_str_keys[$d_src]) as $sk) {
+                    if (preg_match('/@' . preg_quote($d_iter, '/') . '\.item\.' . preg_quote($sk, '/') . '\.(url|id)\b/', $d_body, $ddm)) {
+                        $add_issue(
+                            'double_deref_local_array',
+                            'error',
+                            "Loop `loop.@{$d_iter}` reads `{$ddm[0]}` from `{$d_src}`, where `{$sk}` is already stored as a URL/ID string.",
+                            "Remove `.{$ddm[1]}` so it reads `@{$d_iter}.item.{$sk}` directly.",
+                            true
+                        );
+                    }
+                }
+            }
+        }
+
+        // 13. Writer-vs-reader key mismatch on locally populated `template.(data|content).<arr>` loops
+        //     (e.g. `latest-work-faq-listing` writes ID/post_title/featured_image_url, reads id/title)
+        $written_local_keys = [];
+        if (preg_match_all('/\[aw2\.set\b[^\]]*\bmain\s*=\s*[\'"](template\.(?:data|content)\.[a-zA-Z0-9_-]+)\.(?:\{[^}]+\}|\d+)\.([a-zA-Z0-9_-]+)[\'"]/i', $render_clean, $wlkm, PREG_SET_ORDER)) {
+            foreach ($wlkm as $wlk) {
+                $written_local_keys[$wlk[1]][$wlk[2]] = true;
+            }
+        }
+        if (!empty($written_local_keys) && preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\]]+)\](.*?)\[\/loop\.@\1\]/is', $render_clean, $llm, PREG_SET_ORDER)) {
+            foreach ($llm as $ll) {
+                $l_iter = $ll[1];
+                $l_src  = trim($ll[2]);
+                $l_body = $ll[3];
+                if (!isset($written_local_keys[$l_src])) {
+                    continue;
+                }
+                $wkeys = $written_local_keys[$l_src];
+                if (preg_match_all('/@' . preg_quote($l_iter, '/') . '\.item\.([a-zA-Z0-9_-]+)/', $l_body, $rkm)) {
+                    $mismatched = [];
+                    foreach (array_unique($rkm[1]) as $rk) {
+                        if (!isset($wkeys[$rk]) && in_array($rk, ['id', 'title', 'url', 'featured_image'], true)) {
+                            $mismatched[] = $rk;
+                        }
+                    }
+                    if (!empty($mismatched)) {
+                        $add_issue(
+                            'local_array_key_mismatch',
+                            'error',
+                            "Loop `loop.@{$l_iter}` reads missing key(s) `" . implode(', ', $mismatched) . "` from locally-built `{$l_src}` (written keys: `" . implode(', ', array_keys($wkeys)) . "`).",
+                            "Match the reader loop keys to the keys written into `{$l_src}` (or re-migrate this block from its legacy source).",
+                            false
+                        );
+                    }
+                }
+            }
+        }
+
+        // 14. Thumbnail URL (`php.get_the_post_thumbnail_url`) erroneously passed as attachment ID
+        //     to `wp_get_attachment_*` (e.g. `casestudy-block-new`)
+        if (preg_match_all('/\[php\.get_the_post_thumbnail_url\b[^\]]*\b(?:o\.)?set=[\'"]([^\'"]+)[\'"]/i', $render_clean, $tum)) {
+            foreach ($tum[1] as $tvar) {
+                if (preg_match('/\[php\.wp_get_attachment_[a-z0-9_]+\b[^\]]*\bp1=[\'"]\{' . preg_quote($tvar, '/') . '\}[\'"]/i', $render_clean)) {
+                    $add_issue(
+                        'thumbnail_url_passed_as_id',
+                        'error',
+                        "Variable `{$tvar}` holds a URL from `php.get_the_post_thumbnail_url`, but is passed to `php.wp_get_attachment_*` (which expects an attachment ID).",
+                        "Use `php.get_post_thumbnail_id` instead of `php.get_the_post_thumbnail_url`, or pass `{$tvar}` directly to `<img src=\"...\">`.",
+                        false
+                    );
+                }
+            }
+        }
+
+        // 15. Direct-output custom PHP helpers & debug dump calls
+        //     (e.g. `faq-block`/`faq-listing` calling `php.generate_faq_schema_by_ids` which breaks REST Save)
+        if (preg_match_all('/\[(php\.(?:generate_faq_schema_by_ids|echo|printf|print_r|var_dump|var_export))\b/i', $render_clean, $dpm)) {
+            foreach (array_unique($dpm[1]) as $pfn) {
+                $add_issue(
+                    'direct_output_php_call',
+                    'error',
+                    "`[{$pfn}]` may echo output directly before headers/JSON, breaking Gutenberg REST saves (\"Updating failed\").",
+                    "Update `{$pfn}` to return its output string instead of echoing, or wrap it with output buffering.",
+                    false
+                );
+            }
+        }
+        if (preg_match_all('/\[([a-zA-Z0-9_.@-]+\.dump)\s*\/?\]/i', $render_clean, $ddmp)) {
+            foreach (array_unique($ddmp[1]) as $dtag) {
+                $add_issue(
+                    'debug_dump_call',
+                    'warning',
+                    "Debug output shortcode `[{$dtag}/]` leaks raw internal data to visitors.",
+                    "Remove `[{$dtag}/]` from `[templates.add render]`.",
+                    false
+                );
+            }
+        }
+
+        // 16. Fallback scaffold render template (`awx-field-*`) when no legacy template was matched
+        if (strpos($render_clean, 'awx-field-') !== false) {
+            $add_issue(
+                'fallback_render_template',
+                'warning',
+                'Block uses the plain fallback render template (`awx-field-*`); no legacy template was matched during migration.',
+                'Verify its `service_handler` in the legacy site and regenerate/migrate the render template.',
+                false
             );
         }
 
@@ -3311,14 +3825,19 @@ SFC;
 
         $applied = [];
 
-        // Preserve outer `[template.get wp.wrapper_attributes /]` tag if present so we don't double-wrap
+        // Preserve outer `[template.get wp.wrapper_attributes /]` tag if present so we don't double-wrap,
+        // and strip one level of wrapper indentation so repeated `fix_dgb_sfc()` runs are strictly idempotent.
         $outer_open = '';
         $outer_close = '';
         $inner = $render;
-        if (preg_match('/^\s*(<([a-z0-9]+)\b[^>]*\[template\.get\s+wp\.wrapper_attributes\s*\/?\][^>]*>)\s*(.*?)\s*(<\/\2>)\s*$/is', $render, $owm)) {
+        if (preg_match('/^\s*(<([a-z0-9]+)\b[^>]*\[template\.get\s+wp\.wrapper_attributes\s*\/?\][^>]*>)\r?\n(.*?)\r?\n[ \t]*(<\/\2>)\s*$/is', $render, $owm)) {
             $outer_open = $owm[1];
             $outer_close = $owm[4];
-            $inner = $owm[3];
+            $inner = (string) preg_replace('/^  /m', '', $owm[3]);
+        } elseif (preg_match('/^\s*(<([a-z0-9]+)\b[^>]*\[template\.get\s+wp\.wrapper_attributes\s*\/?\][^>]*>)\s*(.*?)\s*(<\/\2>)\s*$/is', $render, $owm)) {
+            $outer_open = $owm[1];
+            $outer_close = $owm[4];
+            $inner = (string) preg_replace('/^  /m', '', $owm[3]);
         }
 
         // Inline any delegated CPT-backed service calls (e.g. [v3uiblocks.*], [aw_elements.*], etc.)

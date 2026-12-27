@@ -1,0 +1,305 @@
+<?php
+require_once dirname(__DIR__) . '/bootstrap.php';
+
+function wp_get_attachment_url($post_id) {
+    $urls = [
+        401 => 'https://example.com/wp-content/uploads/icon-phone.svg',
+        402 => 'https://example.com/wp-content/uploads/office-pune.svg',
+        501 => 'https://example.com/wp-content/uploads/banner.webp',
+    ];
+    return $urls[(int) $post_id] ?? false;
+}
+function get_post_meta($post_id, $key = '', $single = false) {
+    if ($key === '_wp_attachment_image_alt') {
+        $alts = [401 => 'Phone', 402 => 'Pune Office', 501 => 'Banner'];
+        return $alts[(int) $post_id] ?? '';
+    }
+    return '';
+}
+
+require_once ABSPATH . 'includes/class-migration-blocks.php';
+use aw2\migration\Migration_Blocks;
+
+// 1. Digit-suffixed repeaters (`block_1`, `block_2`) must not truncate at the first `_<digits>_`
+$contactData = [
+    'block_1' => '2',
+    '_block_1' => 'field_block_1',
+    'block_1_0_icon' => '401',
+    '_block_1_0_icon' => 'field_b1_icon',
+    'block_1_0_label' => 'Phone',
+    '_block_1_0_label' => 'field_b1_label',
+    'block_1_1_icon' => '401',
+    'block_1_1_label' => 'Email',
+    'block_2' => '1',
+    'block_2_0_city_icon' => '402',
+    'block_2_0_city' => 'Pune',
+];
+$parsedContact = Migration_Blocks::extract_clean_acf_fields($contactData);
+awx_assert_same([], $parsedContact['scalar_keys'], 'No block_1_0_* or block_2_0_* keys may leak into scalar_keys');
+awx_assert(isset($parsedContact['repeaters']['block_1']) && isset($parsedContact['repeaters']['block_2']), 'block_1 and block_2 repeaters must both be detected');
+awx_assert(!isset($parsedContact['field_keys']['block_1_0_icon']), 'Companion _block_1_0_icon must not leak into top-level field_keys');
+awx_assert_same('Email', $parsedContact['values']['block_1'][1]['label'] ?? '', 'block_1 row 1 label must parse');
+awx_assert_same('Pune', $parsedContact['values']['block_2'][0]['city'] ?? '', 'block_2 row 0 city must parse');
+
+$contactAttrs = Migration_Blocks::convert_acf_attrs_to_dgb(
+    $contactData,
+    ['block_1' => 'content.block_1', 'block_2' => 'content.block_2'],
+    [],
+    [
+        'dgb_fields' => [
+            [
+                'type' => 'row_repeater',
+                'name' => 'block_1',
+                'attr_name' => 'content.block_1',
+                'repeater_fields' => [
+                    ['type' => 'image', 'name' => 'icon'],
+                    ['type' => 'text', 'name' => 'label'],
+                ],
+            ],
+            [
+                'type' => 'row_repeater',
+                'name' => 'block_2',
+                'attr_name' => 'content.block_2',
+                'repeater_fields' => [
+                    ['type' => 'image', 'name' => 'city_icon'],
+                    ['type' => 'text', 'name' => 'city'],
+                ],
+            ],
+        ],
+    ]
+);
+awx_assert_same(2, count($contactAttrs['content.block_1']), 'block_1 must keep both rows');
+awx_assert_same('https://example.com/wp-content/uploads/icon-phone.svg', $contactAttrs['content.block_1'][0]['icon']['url'] ?? '', 'block_1 icon must hydrate');
+awx_assert_same('Pune', $contactAttrs['content.block_2'][0]['city'] ?? '', 'block_2 office row must be preserved');
+
+// Coexisting `block` and `block_1` repeaters must resolve cleanly without collision
+$coexist = Migration_Blocks::extract_clean_acf_fields([
+    'block' => '1',
+    'block_0_title' => 'Base',
+    'block_1' => '1',
+    'block_1_0_icon' => '401',
+]);
+awx_assert_same('Base', $coexist['values']['block'][0]['title'] ?? '', 'Coexisting base repeater `block` must parse');
+awx_assert_same('401', $coexist['values']['block_1'][0]['icon'] ?? '', 'Coexisting digit-suffixed `block_1` must parse');
+
+// 2. `true_false` / `toggle` ACF fields coerce "1"/"0"/"" to strict booleans (top-level and inside repeaters)
+$toggleAttrs = Migration_Blocks::convert_acf_attrs_to_dgb(
+    [
+        'set_h1' => '1',
+        'show_cta' => '0',
+        'empty_flag' => '',
+        'items' => '2',
+        'items_0_featured' => '1',
+        'items_1_featured' => '0',
+    ],
+    [
+        'set_h1' => 'content.set_h1',
+        'show_cta' => 'content.show_cta',
+        'empty_flag' => 'content.empty_flag',
+        'items' => 'content.items',
+    ],
+    [],
+    [
+        'dgb_fields' => [
+            ['type' => 'toggle', 'name' => 'set_h1', 'attr_name' => 'content.set_h1'],
+            ['type' => 'toggle', 'name' => 'show_cta', 'attr_name' => 'content.show_cta'],
+            ['type' => 'toggle', 'name' => 'empty_flag', 'attr_name' => 'content.empty_flag'],
+            [
+                'type' => 'row_repeater',
+                'name' => 'items',
+                'attr_name' => 'content.items',
+                'repeater_fields' => [['type' => 'toggle', 'name' => 'featured']],
+            ],
+        ],
+    ]
+);
+awx_assert($toggleAttrs['content.set_h1'] === true, 'set_h1="1" must coerce to strict bool true');
+awx_assert($toggleAttrs['content.show_cta'] === false, 'show_cta="0" must coerce to strict bool false');
+awx_assert($toggleAttrs['content.empty_flag'] === false, 'empty_flag="" must coerce to strict bool false');
+awx_assert($toggleAttrs['content.items'][0]['featured'] === true, 'Repeater toggle "1" must coerce to true');
+awx_assert($toggleAttrs['content.items'][1]['featured'] === false, 'Repeater toggle "0" must coerce to false');
+
+// 3. Self-referential `template.data.*` inside `[arr.create set="template.data"]` + bare `attachment_id="{...}"`
+$ctaSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+        {"type":"text","name":"title","attr_name":"content.title"}
+      [/fields]
+      [fields new]
+        {"type":"textarea","name":"subtitle","attr_name":"content.subtitle"}
+      [/fields]
+      [fields new]
+        {"type":"image","name":"image","attr_name":"content.image"}
+      [/fields]
+    [/sections]
+  [/arr.create]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [arr.create set="template.data"]
+    [title][template.get content.title /][/title]
+    [subtitle][template.data.subtitle the_content="true" /][/subtitle]
+    [image][aw2.get attachment_url attachment_id="{template.data.image}" size="full" /][/image]
+  [/arr.create]
+  [v3uiblocks.homepage_blocks.new_homepage_cta data="{template.data}" /]
+</div>
+[/templates.add]
+SFC;
+$ctaIssues = Migration_Blocks::audit_dgb_sfc_detailed($ctaSfc, 'new-homepage-cta');
+$ctaCodes = array_column($ctaIssues, 'code');
+awx_assert(in_array('self_ref_template_data', $ctaCodes, true), 'Auditor must flag self_ref_template_data');
+$ctaFix = Migration_Blocks::fix_dgb_sfc($ctaSfc, 'new-homepage-cta');
+awx_assert($ctaFix['changed'] === true, 'fix_dgb_sfc must fix self-referential CTA block');
+awx_assert_contains('[subtitle][template.get content.subtitle the_content="true" /][/subtitle]', $ctaFix['fixed_sfc'], 'Attributes like the_content="true" must be preserved when rewriting template.data.*');
+awx_assert_contains('attachment_id="{template.content.image.id}"', $ctaFix['fixed_sfc'], 'attachment_id must rewrite to template.content.image.id');
+awx_assert_same([], $ctaFix['remaining_issues'], 'Fixed CTA block must have 0 remaining issues');
+awx_assert(Migration_Blocks::fix_dgb_sfc($ctaFix['fixed_sfc'], 'new-homepage-cta')['changed'] === false, 'CTA fix must be idempotent');
+
+// 4. Banner block: bare `attachment_id="{template.content.banner_image}"` + unquoted `src=[...]`
+$bannerSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+        {"type":"image","name":"banner_image","attr_name":"content.banner_image"}
+      [/fields]
+    [/sections]
+  [/arr.create]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  <img src=[aw2.get attachment_url attachment_id="{template.content.banner_image}" size="full"/] width="100" alt="Banner" />
+</div>
+[/templates.add]
+SFC;
+$bannerCodes = array_column(Migration_Blocks::audit_dgb_sfc_detailed($bannerSfc, 'drupal-banner-block'), 'code');
+awx_assert(in_array('bare_media_attachment_id', $bannerCodes, true), 'Auditor must flag bare attachment_id');
+awx_assert(in_array('unquoted_img_src', $bannerCodes, true), 'Auditor must flag unquoted <img src=[...]>');
+$bannerFix = Migration_Blocks::fix_dgb_sfc($bannerSfc, 'drupal-banner-block');
+awx_assert_contains('<img src="[aw2.get attachment_url attachment_id="{template.content.banner_image.id}" size="full"/]" width="100"', $bannerFix['fixed_sfc'], 'Banner fix must append .id and quote src');
+awx_assert_same([], $bannerFix['remaining_issues'], 'Fixed banner must have 0 remaining issues');
+
+// Scalar `image_id` control (default: 0) must NOT trigger bare_media_attachment_id
+$coreHeroSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+        {"type":"image","name":"image_id","attr_name":"content.image_id","default":0}
+      [/fields]
+    [/sections]
+  [/arr.create]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  <img src="[aw2.get attachment_url attachment_id="{template.content.image_id}" size="large" /]" alt="" />
+</div>
+[/templates.add]
+SFC;
+awx_assert_same([], Migration_Blocks::audit_dgb_sfc_detailed($coreHeroSfc, 'wpoets-hero'), 'Scalar image_id (default: 0) must not trigger false positive');
+
+// 5. Double-`.url` prevention & repair on locally built arrays (`drupal-whychhose`, `drupal-timeline-block`)
+$whyChooseSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+        {"type":"row_repeater","name":"tab","attr_name":"content.tab","repeater_fields":[{"type":"image","name":"icon"}]}
+      [/fields]
+    [/sections]
+  [/arr.create]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [template.get content.tab o.set="template.tab" /]
+  [loop.@item template.tab]
+    [arr.create set="template.data.tab.new"]
+      [icon][aw2.get attachment_url attachment_id='{@item.item.icon.id}' size='full'/][/icon]
+    [/arr.create]
+  [/loop.@item]
+  [loop.@item template.data.tab]
+    <img src="[aw2.get @item.item.icon.url/]" width="60" height="60" />
+  [/loop.@item]
+</div>
+[/templates.add]
+SFC;
+$whyCodes = array_column(Migration_Blocks::audit_dgb_sfc_detailed($whyChooseSfc, 'drupal-whychhose'), 'code');
+awx_assert(in_array('double_deref_local_array', $whyCodes, true), 'Auditor must flag double .url on flattened local array key');
+$whyFix = Migration_Blocks::fix_dgb_sfc($whyChooseSfc, 'drupal-whychhose');
+awx_assert_contains('<img src="[aw2.get @item.item.icon/]"', $whyFix['fixed_sfc'], 'fix_dgb_sfc must strip bogus .url on local string array');
+awx_assert_same([], $whyFix['remaining_issues'], 'Fixed why-choose block must have 0 remaining issues (no false bare_media_src)');
+awx_assert(Migration_Blocks::fix_dgb_sfc($whyFix['fixed_sfc'], 'drupal-whychhose')['changed'] === false, 'why-choose fix must be idempotent');
+
+// Fresh generation must also preserve nested repeater `.url` while keeping local array icon as string
+$freshWhy = Migration_Blocks::generate_dgb_sfc(
+    'drupal-whychhose',
+    'Drupal Why Choose',
+    ['tab' => 'content.tab'],
+    ['tab' => ['icon']],
+    [],
+    "[template.get data.tab o.set=\"template.tab\" /]\n[loop.@item template.tab]\n  [arr.create set=\"template.data.tab.new\"]\n    [icon][aw2.get attachment_url attachment_id='{@item.item.icon}' size='full'/][/icon]\n  [/arr.create]\n[/loop.@item]\n[loop.@item template.data.tab]\n  <img src=\"[aw2.get @item.item.icon /]\" />\n[/loop.@item]",
+    [],
+    ['tab' => ['name' => 'tab', 'type' => 'repeater', 'sub_fields' => ['icon' => ['name' => 'icon', 'type' => 'image', 'return_format' => 'url']]]]
+);
+awx_assert_contains("attachment_id='{@item.item.icon.id}'", $freshWhy, 'Fresh generation must pass icon.id into attachment_url');
+awx_assert_contains('<img src="[aw2.get @item.item.icon /]"', $freshWhy, 'Fresh generation must not append .url to flattened local array icon');
+
+// 6. Locally-built `template.data.blogs` / `template.content.slides` must NOT be rewritten as post-select loops
+$latestWorkLegacy = <<<'TPL'
+[arr.create set="template.data"]
+  [section_title][template.data.section_title /][/section_title]
+[/arr.create]
+[template.get data.select_posts o.set="template.select_posts" /]
+[loop.@c template.select_posts]
+  [aw2.set main="template.data.blogs.{@c.counter}.ID"][aw2.get @c.item.ID /][/aw2.set]
+  [aw2.set main="template.data.blogs.{@c.counter}.post_title"][aw2.get @c.item.post_title /][/aw2.set]
+  [aw2.set main="template.data.blogs.{@c.counter}.featured_image_url"][php.get_the_post_thumbnail_url p1="{@c.item.ID}" p2="full" /][/aw2.set]
+[/loop.@c]
+[loop.@items template.data.blogs]
+  <img src="[aw2.get @items.item.featured_image_url /]" />
+  <h3>[aw2.get @items.item.post_title /]</h3>
+  <span>[aw2.get @items.item.ID /]</span>
+[/loop.@items]
+TPL;
+$latestWorkSfc = Migration_Blocks::generate_dgb_sfc(
+    'latest-work-faq-listing',
+    'Latest Work',
+    ['section_title' => 'content.section_title', 'select_posts' => 'content.select_posts'],
+    [],
+    [],
+    $latestWorkLegacy,
+    [],
+    ['section_title' => ['name' => 'section_title', 'type' => 'text'], 'select_posts' => ['name' => 'select_posts', 'type' => 'post_object', 'multiple' => true]]
+);
+awx_assert_contains('[aw2.get @items.item.post_title /]', $latestWorkSfc, 'Reader loop on locally-built template.data.blogs must keep .post_title');
+awx_assert_contains('[aw2.get @items.item.ID /]', $latestWorkSfc, 'Reader loop on locally-built template.data.blogs must keep .ID');
+awx_assert_contains('[aw2.get @items.item.featured_image_url /]', $latestWorkSfc, 'Reader loop on locally-built template.data.blogs must keep .featured_image_url');
+awx_assert_same([], Migration_Blocks::audit_dgb_sfc_detailed($latestWorkSfc, 'latest-work-faq-listing'), 'Fresh latest-work SFC must have 0 audit issues');
+
+// 7. Auditor flags: direct_output_php_call, debug_dump_call, fallback_render_template, local_array_key_mismatch,
+//    thumbnail_url_passed_as_id, and duplicate_arr_create_key
+$manualIssuesSfc = <<<'SFC'
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [arr.create set="template.data"]
+    [content][template.get content.content /][/content]
+    [content][template.get content.content /][/content]
+  [/arr.create]
+  [php.generate_faq_schema_by_ids p1="{template.args}" p2="{template.arr}" /]
+  [template.slide.posts.dump/]
+  <div class="awx-field-title">[template.get content.title /]</div>
+  [aw2.set main="template.data.blogs.{@c.counter}.post_title"][aw2.get @c.item.title /][/aw2.set]
+  [loop.@items template.data.blogs]
+    <h3>[aw2.get @items.item.title /]</h3>
+  [/loop.@items]
+  [php.get_the_post_thumbnail_url p1="{@s.item.id}" p2="full" o.set="do.@featured_image_url" /]
+  [php.wp_get_attachment_image_url p1="{do.@featured_image_url}" p2="full" set="template.url" /]
+</div>
+[/templates.add]
+SFC;
+$manualCodes = array_column(Migration_Blocks::audit_dgb_sfc_detailed($manualIssuesSfc, 'combo-audit'), 'code');
+foreach (['duplicate_arr_create_key', 'direct_output_php_call', 'debug_dump_call', 'fallback_render_template', 'local_array_key_mismatch', 'thumbnail_url_passed_as_id'] as $expectedCode) {
+    awx_assert(in_array($expectedCode, $manualCodes, true), "Auditor must detect {$expectedCode}");
+}
