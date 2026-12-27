@@ -813,10 +813,17 @@ EOT;
         $css[] = '';
         $css[] = '/* Prevent FSE contentSize (48rem) from squeezing migrated legacy .container blocks */';
         $css[] = '.is-layout-constrained > .wp-block-monomyth-ae-content-layout:has([class*="wp-block-dgb-"]),';
+        $css[] = '.is-layout-constrained > .wp-block-monomyth-ae-content-layout:has(.container),';
+        $css[] = '.is-layout-constrained > .wp-block-monomyth-ae-archive-layout:has(.container),';
         $css[] = '.is-layout-constrained > [class*="wp-block-dgb-"]:has(.container) {';
         $css[] = '  max-width: 100%;';
         $css[] = '  width: 100%;';
         $css[] = '}';
+        $css[] = '';
+        $css[] = '/* Ensure legacy font-size utility classes beat unlayered theme rules (e.g. .entry-content p) */';
+        foreach ($font_sizes as $cls => $var) {
+            $css[] = ".entry-content .{$cls}, .entry-content .{$cls} p { font-size: {$var}; }";
+        }
 
         return implode("\n", $css);
     }

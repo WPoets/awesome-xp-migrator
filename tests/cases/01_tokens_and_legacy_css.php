@@ -23,5 +23,11 @@ awx_assert_contains('.gap-7 { height: var(--awx-space-5); }', $css, '.gap-7 must
 awx_assert_not_contains('.gap-7 { gap:', $css, '.gap-7 must not emit flexbox gap');
 awx_assert_contains('.pad-y-8 { padding-top: var(--awx-space-6); padding-bottom: var(--awx-space-6); }', $css, '.pad-y-8 should map cleanly');
 awx_assert_contains('.is-layout-constrained > .wp-block-monomyth-ae-content-layout:has([class*="wp-block-dgb-"])', $css, 'Should un-constrain ae-content-layout wrapping DGB blocks');
+awx_assert_contains('.is-layout-constrained > .wp-block-monomyth-ae-content-layout:has(.container)', $css, 'Should un-constrain single-post ae-content-layout wrapping .container');
+awx_assert_contains('.is-layout-constrained > .wp-block-monomyth-ae-archive-layout:has(.container)', $css, 'Should un-constrain archive ae-archive-layout wrapping .container');
 awx_assert_contains('.is-layout-constrained > [class*="wp-block-dgb-"]:has(.container)', $css, 'Should un-constrain direct DGB blocks wrapping .container');
 awx_assert_contains('max-width: 100%;', $css, 'FSE width override must set max-width: 100%');
+awx_assert_contains('.entry-content .font-size-big, .entry-content .font-size-big p { font-size: var(--awx-font-size-1); }', $css, 'Unlayered .font-size-big override must beat .entry-content p');
+$layerClose = strpos($css, "\n}\n");
+$fontBigOverride = strpos($css, '.entry-content .font-size-big');
+awx_assert($layerClose !== false && $fontBigOverride !== false && $fontBigOverride > $layerClose, '.entry-content .font-size-* overrides must be emitted outside @layer legacy');
