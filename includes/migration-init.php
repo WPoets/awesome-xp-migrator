@@ -265,7 +265,7 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
     } else {
         $scan_pts = ['page', 'post', 'wp_block'];
     }
-    $discovered = Migration_Blocks::discover_acf_blocks($scan_pts);
+    $discovered = Migration_Blocks::discover_acf_blocks($scan_pts, true);
 
     $discovered_by_norm = [];
     foreach ($discovered as $dk => $dv) {
@@ -375,9 +375,10 @@ add_action('wp_ajax_awx_mig_preview_dgb_sfcs', function () {
             $spec['extra_params'],
             $spec['legacy_template'],
             [
-                'description'      => $spec['description'],
-                'array_fields'     => $spec['array_fields'],
-                'nested_repeaters' => $spec['nested_repeaters'],
+                'description'       => $spec['description'],
+                'array_fields'      => $spec['array_fields'],
+                'nested_repeaters'  => $spec['nested_repeaters'],
+                'existing_controls' => Migration_Blocks::get_dgb_block_controls($slug),
             ],
             $spec['acf_fields']
         );

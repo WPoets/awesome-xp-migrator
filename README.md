@@ -28,6 +28,17 @@ Once all pages are verified, **deactivate and delete `awesome-xp-migrator`**. Aw
 
 ## Changelog
 
+### 1.1.2
+- Prevented control-type downgrades when regenerating `dgb/` blocks after page migration (N1/N2): `discover_acf_blocks()` now accepts `$include_backup_schema = true` (used by Step 5 preview) to recover repeaters, nested repeaters, array fields, and `field_*` keys from `_awx_pre_migration_content` without altering live `post_count`/`post_ids`.
+- Hardened `generate_dgb_sfc()` to preserve existing `aw_gb_blocks` richer control definitions (`existing_controls`) and infer `row_repeater` (including nested `child_tabs`) and multi `post-select` controls from legacy template loops when ACF metadata is absent.
+- Fixed `build_dgb_control_def()` to emit numeric defaults (`default_value` or `0`) for `number` controls instead of `""`.
+- Added `control_type_mismatch` audit check covering `text`/`textarea`/`number`/`toggle` controls and single `post-select`/`taxonomy-select` controls looped via `[loop.@...]`, plus non-numeric `number` defaults.
+- Restored paragraph breaks for rich-body `textarea` repeater subfields (`content`, `description`, `body`, `year_detail`, `answer`) and ACF `wysiwyg` fields output directly inside `<div>...</div>` by appending `the_content="true"` during migration and Step 8 auto-fix (`wysiwyg_missing_the_content`).
+- Auto-stripped uncommented `[path.dump/]` debug tags (`debug_dump_call`, leaving `//**...**//` comments untouched) and deduplicated exact identical `[key]...[/key]` entries inside `[arr.create]` (`duplicate_arr_create_key`).
+- Fixed `post_select_legacy_prop` so legacy post properties accessed inside `row_repeater` loops (e.g. `team-page-position-block.card`) report `auto_fixable: false` with a clear subfield replacement hint.
+- Broadened FSE full-width CSS overrides in `Migration_Tokens::generate_legacy_css_wrapper()` to un-constrain all direct `wp-block-dgb-*` blocks (including full-bleed sections without `.container`) and `wp-block-monomyth-ae-archive-layout` wrapping `dgb/` blocks or `.content_image_block`.
+- Expanded regression assertions in `tests/cases/01_tokens_and_legacy_css.php` and `tests/cases/08_v3_migration_regressions.php`.
+
 ### 1.1.1
 - Automatically simplified verbose `[aw2.set main="X"][aw2.get Y /][/aw2.set]` wrappers into `[aw2.get Y o.set="X" /]` during migration and Step 8 auto-fix (avoiding captured trailing whitespace and reducing mismatched closing tag risk).
 - Updated all 6 local-array tracking and audit checks to recognize `o.set="template.(data|content).<arr>..."` and `set=` alongside `[aw2.set main="..."]`.

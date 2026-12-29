@@ -64,7 +64,7 @@ class Migration_Blocks
      *
      * @return array<string, array> Keyed by full block name e.g. `acf/hero-banner`
      */
-    public static function discover_acf_blocks(array $post_types = ['page', 'post', 'wp_block']): array
+    public static function discover_acf_blocks(array $post_types = ['page', 'post', 'wp_block'], bool $include_backup_schema = false): array
     {
         $inventory = [];
 
@@ -146,6 +146,79 @@ class Migration_Blocks
                 foreach ($rows as $row) {
                     $blocks = parse_blocks($row->post_content);
                     self::collect_acf_usage_from_tree($blocks, (int) $row->ID, $inventory);
+                }
+            }
+        }
+
+        // 3b. Optionally enrich schema metadata (fields, repeaters, nested_repeaters, array_fields,
+        //     observed field_xxx keys) from `_awx_pre_migration_content` backups so regenerating blocks
+        //     after Step 7 page migration never drops repeater/array/field-key definitions.
+        if ($include_backup_schema && isset($wpdb)) {
+            $backup_sql = $wpdb->prepare(
+                "SELECT p.ID, pm.meta_value AS backup_content
+                 FROM {$wpdb->posts} p
+                 INNER JOIN {$wpdb->postmeta} pm ON p.ID = pm.post_id
+                 WHERE pm.meta_key = %s
+                 AND pm.meta_value LIKE %s
+                 AND p.post_status != 'trash'",
+                '_awx_pre_migration_content',
+                '%<!-- wp:acf/%'
+            );
+            $backup_rows = $wpdb->get_results($backup_sql);
+            if (is_array($backup_rows)) {
+                $backup_inv = [];
+                foreach ($backup_rows as $brow) {
+                    $b_blocks = parse_blocks((string) $brow->backup_content);
+                    self::collect_acf_usage_from_tree($b_blocks, (int) $brow->ID, $backup_inv);
+                }
+                foreach ($backup_inv as $bfull => $bentry) {
+                    if (!isset($inventory[$bfull])) {
+                        $inventory[$bfull] = [
+                            'name'            => $bfull,
+                            'slug'            => $bentry['slug'],
+                            'title'           => $bentry['title'],
+                            'description'     => '',
+                            'icon'            => 'layout',
+                            'service_handler' => '',
+                            'legacy_template' => '',
+                            'registered'      => false,
+                            'post_count'      => 0,
+                            'post_ids'        => [],
+                            'fields'          => $bentry['fields'] ?? [],
+                            'repeaters'       => $bentry['repeaters'] ?? [],
+                            'array_fields'    => $bentry['array_fields'] ?? [],
+                            'nested_repeaters' => $bentry['nested_repeaters'] ?? [],
+                            '_observed_field_keys' => $bentry['_observed_field_keys'] ?? [],
+                        ];
+                    } else {
+                        $inventory[$bfull]['fields'] = array_values(array_unique(array_merge(
+                            $inventory[$bfull]['fields'] ?? [],
+                            $bentry['fields'] ?? []
+                        )));
+                        $inventory[$bfull]['array_fields'] = array_values(array_unique(array_merge(
+                            $inventory[$bfull]['array_fields'] ?? [],
+                            $bentry['array_fields'] ?? []
+                        )));
+                        foreach (($bentry['repeaters'] ?? []) as $rep_k => $rep_subs) {
+                            $inventory[$bfull]['repeaters'][$rep_k] = array_values(array_unique(array_merge(
+                                $inventory[$bfull]['repeaters'][$rep_k] ?? [],
+                                $rep_subs
+                            )));
+                        }
+                        foreach (($bentry['nested_repeaters'] ?? []) as $rep_k => $n_map) {
+                            foreach ($n_map as $n_sub => $n_keys) {
+                                $inventory[$bfull]['nested_repeaters'][$rep_k][$n_sub] = array_values(array_unique(array_merge(
+                                    $inventory[$bfull]['nested_repeaters'][$rep_k][$n_sub] ?? [],
+                                    $n_keys
+                                )));
+                            }
+                        }
+                        foreach (($bentry['_observed_field_keys'] ?? []) as $ok => $ov) {
+                            if (!isset($inventory[$bfull]['_observed_field_keys'][$ok])) {
+                                $inventory[$bfull]['_observed_field_keys'][$ok] = $ov;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1955,6 +2028,38 @@ class Migration_Blocks
             );
         }
 
+        // Strip uncommented debug `[path.dump/]` tags (e.g. `casestudy-block-case-study-by-industry` line 205),
+        // leaving `//**...**//` comments untouched.
+        $rewritten = (string) preg_replace_callback(
+            '/(\/\/\*\*.*?\*\*\/\/)|[ \t]*\[[a-zA-Z0-9_.@-]+\.dump\s*\/?\][ \t]*\r?\n?/is',
+            static fn($m) => (isset($m[1]) && $m[1] !== '') ? $m[1] : '',
+            (string) $rewritten
+        );
+
+        // Deduplicate exact identical `[key]...[/key]` entries inside `[arr.create ...]`
+        // (e.g. `campaign-banner`'s duplicate `[content]...[/content]`).
+        $rewritten = (string) preg_replace_callback(
+            '/(\[arr\.create\b[^\]]*\])(.*?)(\[\/arr\.create\])/is',
+            static function ($am) {
+                $body = $am[2];
+                $seen = [];
+                $new_body = (string) preg_replace_callback(
+                    '/([ \t]*)\[([a-zA-Z0-9_-]+)\]((?:(?!\[\/\2\]).)*)\[\/\2\]([ \t]*\r?\n?)/is',
+                    static function ($em) use (&$seen) {
+                        $sig = strtolower($em[2]) . "\0" . trim($em[3]);
+                        if (isset($seen[$sig])) {
+                            return '';
+                        }
+                        $seen[$sig] = true;
+                        return $em[0];
+                    },
+                    $body
+                );
+                return $am[1] . $new_body . $am[3];
+            },
+            (string) $rewritten
+        );
+
         // Simplify verbose `[aw2.set main="X"][aw2.get Y /][/aw2.set]` wrappers into
         // `[aw2.get Y o.set="X" /]` (avoiding captured trailing whitespace and mismatched `[/aw2.set]` tags).
         $rewritten = (string) preg_replace_callback(
@@ -1969,6 +2074,48 @@ class Migration_Blocks
             },
             (string) $rewritten
         );
+
+        // Ensure ACF `wysiwyg` / rich-body `textarea` fields output directly inside `<div>...</div>`
+        // preserve paragraph breaks via `the_content="true"` (DGB maps `wysiwyg` -> `textarea`, losing
+        // ACF's automatic `wpautop()` formatting, e.g. `drupal-timeline-block`).
+        $rich_top_fields = [];
+        $rich_sub_fields = [];
+        foreach ($acf_fields as $af_name => $af_meta) {
+            if (!is_array($af_meta)) {
+                continue;
+            }
+            $af_type = strtolower((string) ($af_meta['type'] ?? ''));
+            if ($af_type === 'wysiwyg') {
+                $rich_top_fields[(string) $af_name] = true;
+            }
+            if ($af_type === 'repeater' && !empty($af_meta['sub_fields']) && is_array($af_meta['sub_fields'])) {
+                foreach ($af_meta['sub_fields'] as $sf_name => $sf_meta) {
+                    $sf_type = strtolower((string) ($sf_meta['type'] ?? ''));
+                    if (
+                        $sf_type === 'wysiwyg'
+                        || ($sf_type === 'textarea' && in_array(strtolower((string) $sf_name), ['content', 'description', 'body', 'year_detail', 'answer'], true))
+                    ) {
+                        $rich_sub_fields[(string) $sf_name] = true;
+                    }
+                }
+            }
+        }
+        if (!empty($rich_sub_fields)) {
+            $sub_alt = implode('|', array_map(static fn($k) => preg_quote($k, '/'), array_keys($rich_sub_fields)));
+            $rewritten = (string) preg_replace(
+                '/(<div\b[^>]*>\s*\[aw2\.get\s+@[a-zA-Z0-9_-]+\.item\.(?:' . $sub_alt . '))(\s*\/?\s*\]\s*<\/div>)/is',
+                '$1 the_content="true"$2',
+                (string) $rewritten
+            );
+        }
+        if (!empty($rich_top_fields)) {
+            $top_alt = implode('|', array_map(static fn($k) => preg_quote($k, '/'), array_keys($rich_top_fields)));
+            $rewritten = (string) preg_replace(
+                '/(<div\b[^>]*>\s*\[template\.get\s+(?:content|data)\.(?:' . $top_alt . '))(\s*\/?\s*\]\s*<\/div>)/is',
+                '$1 the_content="true"$2',
+                (string) $rewritten
+            );
+        }
 
         $indented = preg_replace('/^/m', '  ', (string) $rewritten);
         return "<div [template.get wp.wrapper_attributes /]>\n{$indented}\n</div>";
@@ -2100,6 +2247,9 @@ class Migration_Blocks
         $default = '';
         if ($type === 'toggle') {
             $default = false;
+        } elseif ($type === 'number') {
+            $dv = $acf_meta['default_value'] ?? null;
+            $default = is_numeric($dv) ? (0 + $dv) : 0;
         } elseif ($is_multi || $type === 'taxonomy-select') {
             $default = [];
         }
@@ -2174,6 +2324,8 @@ class Migration_Blocks
         $style_fields = [];
         $array_fields = array_flip((array) ($meta['array_fields'] ?? []));
         $nested_repeaters_map = (array) ($meta['nested_repeaters'] ?? []);
+        $existing_controls = is_array($meta['existing_controls'] ?? null) ? $meta['existing_controls'] : [];
+        $template_list_hints = self::infer_list_controls_from_template($legacy_template);
 
         // Index known acf_fields by raw `field_...` key as well so raw keys find their metadata
         $acf_by_key = [];
@@ -2198,30 +2350,104 @@ class Migration_Blocks
             $ns = $parts[0] ?? 'content';
             $name = $parts[1] ?? sanitize_key($old_key);
 
-            if (isset($repeaters[$old_key]) || ($acf_meta['type'] ?? '') === 'repeater') {
-                $sub_keys = !empty($repeaters[$old_key]) ? $repeaters[$old_key] : array_keys($acf_meta['sub_fields'] ?? []);
-                $def = self::build_dgb_control_def(
-                    $name,
-                    $label,
-                    'row_repeater',
-                    $acf_meta,
-                    true,
-                    $target_attr,
-                    $sub_keys,
-                    $nested_repeaters_map[$old_key] ?? []
-                );
+            $existing_ctrl = $existing_controls[$target_attr] ?? ($existing_controls[$name] ?? ($existing_controls[$old_key] ?? null));
+            $existing_type = is_array($existing_ctrl) ? strtolower((string) ($existing_ctrl['type'] ?? '')) : '';
+            $tpl_hint = $template_list_hints[$old_key] ?? ($template_list_hints[$name] ?? null);
+            $is_tpl_repeater = is_array($tpl_hint) && ($tpl_hint['type'] ?? '') === 'row_repeater';
+            $is_tpl_post_select = is_array($tpl_hint) && ($tpl_hint['type'] ?? '') === 'post-select';
+
+            $is_repeater = isset($repeaters[$old_key])
+                || ($acf_meta['type'] ?? '') === 'repeater'
+                || ($existing_type === 'row_repeater' && empty($acf_meta['type']))
+                || ($is_tpl_repeater && empty($acf_meta['type']));
+
+            if ($is_repeater) {
+                $sub_keys = !empty($repeaters[$old_key])
+                    ? $repeaters[$old_key]
+                    : array_keys($acf_meta['sub_fields'] ?? []);
+                $nested_for_rep = $nested_repeaters_map[$old_key] ?? [];
+                if (empty($sub_keys) && is_array($existing_ctrl) && !empty($existing_ctrl['repeater_fields']) && is_array($existing_ctrl['repeater_fields'])) {
+                    // Preserve existing repeater_fields verbatim when ACF/backup metadata is absent
+                    $sub_fields_from_existing = $existing_ctrl['repeater_fields'];
+                    $def = [
+                        'type'            => 'row_repeater',
+                        'name'            => $name,
+                        'label'           => !empty($existing_ctrl['label']) ? (string) $existing_ctrl['label'] : $label,
+                        'repeater_fields' => $sub_fields_from_existing,
+                        'attr_name'       => $target_attr,
+                    ];
+                    if (!empty($acf_meta['instructions'])) {
+                        $def['help'] = (string) $acf_meta['instructions'];
+                    } elseif (!empty($existing_ctrl['help'])) {
+                        $def['help'] = (string) $existing_ctrl['help'];
+                    }
+                } else {
+                    if (empty($sub_keys) && $is_tpl_repeater && !empty($tpl_hint['sub_keys'])) {
+                        $sub_keys = $tpl_hint['sub_keys'];
+                    }
+                    if (empty($nested_for_rep) && $is_tpl_repeater && !empty($tpl_hint['nested_repeaters'])) {
+                        $nested_for_rep = $tpl_hint['nested_repeaters'];
+                    }
+                    $def = self::build_dgb_control_def(
+                        $name,
+                        $label,
+                        'row_repeater',
+                        $acf_meta,
+                        true,
+                        $target_attr,
+                        $sub_keys,
+                        $nested_for_rep
+                    );
+                }
             } else {
                 $acf_type = (string) ($acf_meta['type'] ?? '');
                 $is_obs_array = isset($array_fields[$old_key]) || (!empty($acf_meta['name']) && isset($array_fields[$acf_meta['name']]));
                 $type = self::map_acf_type_to_dgb($acf_type, $old_key);
-                if ($acf_type === '' && $is_obs_array) {
-                    if (preg_match('/(post|posts|casestudy|faq|related)/i', (string) $old_key)) {
+                if ($acf_type === '' && $is_tpl_post_select) {
+                    $type = 'post-select';
+                    $is_obs_array = true;
+                } elseif ($acf_type === '' && $is_obs_array) {
+                    if (preg_match('/(post|posts|casestudy|faq|related|testimonial)/i', (string) $old_key)) {
                         $type = 'post-select';
                     } elseif (preg_match('/(tax|term|cat|category|tag)/i', (string) $old_key)) {
                         $type = 'taxonomy-select';
                     } else {
                         $type = 'select';
                     }
+                }
+                // Never silently downgrade an existing richer control type to text/textarea when ACF metadata is missing
+                $rich_types = ['post-select', 'taxonomy-select', 'select', 'radio', 'checkbox', 'toggle', 'image', 'file', 'number'];
+                if ($acf_type === '' && in_array($type, ['text', 'textarea'], true) && in_array($existing_type, $rich_types, true)) {
+                    $type = $existing_type;
+                }
+                if (is_array($existing_ctrl) && $type === $existing_type) {
+                    if (!empty($existing_ctrl['multiple']) && empty($acf_meta['multiple'])) {
+                        $is_obs_array = true;
+                    }
+                    if ($type === 'post-select' && empty($acf_meta['post_type']) && !empty($existing_ctrl['post_type'])) {
+                        $acf_meta['post_type'] = [(string) $existing_ctrl['post_type']];
+                    }
+                    if ($type === 'taxonomy-select' && empty($acf_meta['taxonomy']) && !empty($existing_ctrl['taxonomy'])) {
+                        $acf_meta['taxonomy'] = (string) $existing_ctrl['taxonomy'];
+                    }
+                    if (in_array($type, ['select', 'radio', 'checkbox'], true) && empty($acf_meta['choices']) && !empty($existing_ctrl['options']) && is_array($existing_ctrl['options'])) {
+                        $choices = [];
+                        foreach ($existing_ctrl['options'] as $opt) {
+                            if (is_array($opt) && isset($opt['value'])) {
+                                $choices[(string) $opt['value']] = (string) ($opt['label'] ?? $opt['value']);
+                            }
+                        }
+                        if (!empty($choices)) {
+                            $acf_meta['choices'] = $choices;
+                        }
+                    }
+                    if ($type === 'number' && !isset($acf_meta['default_value']) && isset($existing_ctrl['default']) && is_numeric($existing_ctrl['default'])) {
+                        $acf_meta['default_value'] = 0 + $existing_ctrl['default'];
+                    }
+                }
+                // If template loops a post-select control, it MUST be multiple: true
+                if ($type === 'post-select' && $is_tpl_post_select) {
+                    $is_obs_array = true;
                 }
                 $def = self::build_dgb_control_def($name, $label, $type, $acf_meta, $is_obs_array, $target_attr);
             }
@@ -3438,6 +3664,39 @@ SFC;
                 }
                 if (preg_match('/@' . preg_quote($iter, '/') . '\.item\.(featured_image_url|featured_image_id|thumbnail_id|post_thumbnail_id|featured_image\.url|featured_image\.id|post_title|post_content|post_excerpt|post_name|post_date|permalink|ID|term_id|meta\.)/', $body, $pm)) {
                     $prop = $pm[1];
+                    $is_repeater_loop = false;
+                    $rep_attr = '';
+                    $rep_fields_map = [];
+                    if (preg_match_all('/\[fields\s+new\](.*?)\[\/fields\]/is', $sfc, $rfm_ps)) {
+                        foreach ($rfm_ps[1] as $raw_rf) {
+                            $rfd = json_decode(trim($raw_rf), true);
+                            if (is_array($rfd) && strtolower((string) ($rfd['type'] ?? '')) === 'row_repeater' && !empty($rfd['name'])) {
+                                $rep_fields_map[(string) $rfd['name']] = (string) ($rfd['attr_name'] ?? ('content.' . $rfd['name']));
+                            }
+                        }
+                    }
+                    foreach ($rep_fields_map as $rname => $rattr) {
+                        $rname_q = preg_quote($rname, '/');
+                        $rattr_q = preg_quote($rattr, '/');
+                        if (
+                            preg_match('/^(?:template\.)?(?:' . $rattr_q . '|(?:data|content)\.' . $rname_q . ')$/i', $src)
+                            || preg_match('/\[(?:template|aw2)\.get\s+(?:template\.)?(?:' . $rattr_q . '|(?:data|content)\.' . $rname_q . ')\b[^\]]*\b(?:o\.)?set=[\'"]?' . preg_quote($src, '/') . '[\'"]?/i', $render_clean)
+                        ) {
+                            $is_repeater_loop = true;
+                            $rep_attr = $rattr;
+                            break;
+                        }
+                    }
+                    if ($is_repeater_loop) {
+                        $add_issue(
+                            'post_select_legacy_prop',
+                            'error',
+                            "Loop `loop.@{$iter}` iterates `row_repeater` `{$rep_attr}` but accesses legacy post property `{$pm[0]}`.",
+                            "Replace `{$pm[0]}` with the matching repeater subfield (e.g. `@{$iter}.item.title`) or remove it.",
+                            false
+                        );
+                        continue;
+                    }
                     $hint = "Rewrite `{$pm[0]}` for DGB `{id, title, url}` items";
                     if ($prop === 'featured_image_url' || $prop === 'featured_image.url') {
                         $hint = "Rewrite `{$pm[0]}` to `[php.get_the_post_thumbnail_url p1=\"{@{$iter}.item.id}\" p2=\"full\" /]`.";
@@ -3625,16 +3884,23 @@ SFC;
                     }
                 }
                 // Duplicate [key]...[/key] entries inside `[arr.create set="template.data"]`
-                if (preg_match_all('/\[([a-zA-Z0-9_-]+)\](?:(?!\[\/\1\]).)*\[\/\1\]/is', $inner, $dkm)) {
-                    $counts = array_count_values($dkm[1]);
-                    foreach ($counts as $dk => $cnt) {
+                if (preg_match_all('/\[([a-zA-Z0-9_-]+)\]((?:(?!\[\/\1\]).)*)\[\/\1\]/is', $inner, $dkm, PREG_SET_ORDER)) {
+                    $by_key = [];
+                    foreach ($dkm as $dk_hit) {
+                        $by_key[$dk_hit[1]][] = trim($dk_hit[2]);
+                    }
+                    foreach ($by_key as $dk => $bodies) {
+                        $cnt = count($bodies);
                         if ($cnt > 1) {
+                            $all_identical = count(array_unique($bodies)) === 1;
                             $add_issue(
                                 'duplicate_arr_create_key',
                                 'warning',
                                 "Duplicate key `[{$dk}]` ({$cnt}x) inside `[arr.create set=\"template.data\"]`.",
-                                "Remove the duplicate `[{$dk}]...[/{$dk}]` entry.",
-                                false
+                                $all_identical
+                                    ? "Remove the identical duplicate `[{$dk}]...[/{$dk}]` entry."
+                                    : "Review and remove the duplicate `[{$dk}]...[/{$dk}]` entry manually.",
+                                $all_identical
                             );
                         }
                     }
@@ -3791,7 +4057,7 @@ SFC;
                     'warning',
                     "Debug output shortcode `[{$dtag}/]` leaks raw internal data to visitors.",
                     "Remove `[{$dtag}/]` from `[templates.add render]`.",
-                    false
+                    true
                 );
             }
         }
@@ -3827,7 +4093,216 @@ SFC;
             }
         }
 
+        // 18. Control type mismatches where a scalar/single control is looped as a list
+        //     or a `number` control carries a non-numeric string default (e.g. N1/N2 regressions).
+        if (preg_match_all('/\[fields\s+new\](.*?)\[\/fields\]/is', $sfc, $cfm)) {
+            $scalar_or_single = [];
+            foreach ($cfm[1] as $raw_ctrl) {
+                $ctrl = json_decode(trim($raw_ctrl), true);
+                if (!is_array($ctrl) || empty($ctrl['name'])) {
+                    continue;
+                }
+                $cname = (string) $ctrl['name'];
+                $ctype = strtolower((string) ($ctrl['type'] ?? 'text'));
+                $cattr = (string) ($ctrl['attr_name'] ?? ('content.' . $cname));
+
+                if ($ctype === 'number' && array_key_exists('default', $ctrl) && !is_numeric($ctrl['default']) && $ctrl['default'] !== null) {
+                    $add_issue(
+                        'control_type_mismatch',
+                        'error',
+                        "Number control `{$cattr}` has non-numeric default `" . wp_json_encode($ctrl['default']) . "`, which can fail block schema validation on Save.",
+                        'Set `"default": 0` (or another numeric default).',
+                        false
+                    );
+                }
+
+                if (in_array($ctype, ['text', 'textarea', 'number', 'toggle'], true)) {
+                    $scalar_or_single[$cname] = ['type' => $ctype, 'attr' => $cattr, 'multi' => false];
+                } elseif (in_array($ctype, ['post-select', 'taxonomy-select'], true) && empty($ctrl['multiple'])) {
+                    $scalar_or_single[$cname] = ['type' => $ctype, 'attr' => $cattr, 'multi' => false];
+                }
+            }
+
+            if (!empty($scalar_or_single)) {
+                $loop_sources = [];
+                if (preg_match_all('/\[loop\.@[a-zA-Z0-9_-]+\s+([^\s\]]+)/i', $render_clean, $lsm)) {
+                    foreach ($lsm[1] as $ls) {
+                        $loop_sources[trim($ls, "'\"{}")] = true;
+                    }
+                }
+                foreach ($scalar_or_single as $cname => $info) {
+                    $attr_q = preg_quote($info['attr'], '/');
+                    $name_q = preg_quote($cname, '/');
+                    $is_looped = false;
+                    $loop_evidence = '';
+                    foreach (array_keys($loop_sources) as $ls) {
+                        if (preg_match('/^(?:template\.)?(?:' . $attr_q . '|(?:data|content)\.' . $name_q . ')$/i', $ls)) {
+                            $is_looped = true;
+                            $loop_evidence = $ls;
+                            break;
+                        }
+                    }
+                    if (!$is_looped) {
+                        $assign_pat = '/\[(?:php\.get_field\b[^\]]*\bp1=[\'"]?' . $name_q . '[\'"]?|(?:template|aw2)\.get\s+(?:template\.)?(?:' . $attr_q . '|(?:data|content)\.' . $name_q . ')\b)[^\]]*\b(?:o\.)?set=[\'"]?([^\'"\s\/\]]+)[\'"]?/i';
+                        if (preg_match_all($assign_pat, $render_clean, $am)) {
+                            foreach ($am[1] as $avar) {
+                                if (isset($loop_sources[$avar])) {
+                                    $is_looped = true;
+                                    $loop_evidence = $avar;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ($is_looped) {
+                        if (in_array($info['type'], ['post-select', 'taxonomy-select'], true)) {
+                            $add_issue(
+                                'control_type_mismatch',
+                                'error',
+                                "Control `{$info['attr']}` has `type: \"{$info['type']}\"` with `multiple: false`, but is looped over via `{$loop_evidence}`.",
+                                'Set `"multiple": true` and `"default": []` (and verify its `post_type`/`taxonomy`).',
+                                false
+                            );
+                        } else {
+                            $add_issue(
+                                'control_type_mismatch',
+                                'error',
+                                "Control `{$info['attr']}` has `type: \"{$info['type']}\"` but is looped over via `{$loop_evidence}` (WordPress will hide/drop list data on Save).",
+                                'Restore it to `row_repeater` (with its sub-fields) or `post-select` (`multiple: true`).',
+                                false
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 19. Rich-body `textarea` repeater subfields output directly inside `<div>...</div>`
+        //     without `the_content="true"` (paragraphs collapse after ACF `wysiwyg` -> DGB `textarea`).
+        if (preg_match_all('/\[fields\s+new\](.*?)\[\/fields\]/is', $sfc, $rfm)) {
+            $rich_ta_subs = [];
+            foreach ($rfm[1] as $raw_ctrl) {
+                $ctrl = json_decode(trim($raw_ctrl), true);
+                if (!is_array($ctrl) || strtolower((string) ($ctrl['type'] ?? '')) !== 'row_repeater') {
+                    continue;
+                }
+                foreach (($ctrl['repeater_fields'] ?? []) as $rf) {
+                    if (
+                        is_array($rf)
+                        && strtolower((string) ($rf['type'] ?? '')) === 'textarea'
+                        && in_array(strtolower((string) ($rf['name'] ?? '')), ['content', 'description', 'body', 'year_detail', 'answer'], true)
+                    ) {
+                        $rich_ta_subs[(string) $rf['name']] = true;
+                    }
+                }
+            }
+            if (!empty($rich_ta_subs)) {
+                foreach (array_keys($rich_ta_subs) as $rsub) {
+                    if (preg_match('/<div\b[^>]*>\s*\[aw2\.get\s+@[a-zA-Z0-9_-]+\.item\.' . preg_quote($rsub, '/') . '\s*\/?\s*\]\s*<\/div>/is', $render_clean)) {
+                        $add_issue(
+                            'wysiwyg_missing_the_content',
+                            'warning',
+                            "Repeater textarea subfield `{$rsub}` is rendered inside `<div>` without `the_content=\"true\"` (line breaks/paragraphs will collapse into one block).",
+                            "Add `the_content=\"true\"` to `[aw2.get @<iter>.item.{$rsub} /]`.",
+                            true
+                        );
+                    }
+                }
+            }
+        }
+
         return $issues;
+    }
+
+    /**
+     * Infer `row_repeater` / multi `post-select` hints from a legacy render template
+     * by inspecting fields assigned/passed into `[loop.@...]` blocks.
+     *
+     * @return array<string, array{type:string, sub_keys?:string[], nested_repeaters?:array<string, string[]>}>
+     */
+    private static function infer_list_controls_from_template(string $legacy_template): array
+    {
+        $hints = [];
+        if (trim($legacy_template) === '') {
+            return $hints;
+        }
+        $clean = (string) preg_replace('/\/\/\*\*.*?\*\*\/\//s', '', $legacy_template);
+        $var_to_field = [];
+
+        if (preg_match_all('/\[php\.get_field\b[^\]]*\bp1=[\'"]?([a-zA-Z0-9_-]+)[\'"]?[^\]]*\b(?:o\.)?set=[\'"]?([^\'"\s\/\]]+)[\'"]?/i', $clean, $gm, PREG_SET_ORDER)) {
+            foreach ($gm as $m) {
+                $var_to_field[$m[2]] = $m[1];
+            }
+        }
+        if (preg_match_all('/\[(?:template|aw2)\.get\s+(?:template\.)?(?:data|content)\.([a-zA-Z0-9_-]+)\b[^\]]*\b(?:o\.)?set=[\'"]?([^\'"\s\/\]]+)[\'"]?/i', $clean, $tm, PREG_SET_ORDER)) {
+            foreach ($tm as $m) {
+                $var_to_field[$m[2]] = $m[1];
+            }
+        }
+
+        if (!preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\s\]]+)\](.*?)\[\/loop\.@\1\]/is', $clean, $lm, PREG_SET_ORDER)) {
+            return $hints;
+        }
+
+        foreach ($lm as $m) {
+            $iter = $m[1];
+            $src = trim($m[2], "'\"{}");
+            $body = $m[3];
+            $field = null;
+            if (isset($var_to_field[$src])) {
+                $field = $var_to_field[$src];
+            } elseif (preg_match('/^(?:template\.)?(?:data|content)\.([a-zA-Z0-9_-]+)$/', $src, $sm)) {
+                $field = $sm[1];
+            }
+            if ($field === null || $field === '') {
+                continue;
+            }
+            $iter_q = preg_quote($iter, '/');
+            $is_post_loop = (bool) preg_match('/@' . $iter_q . '\.item\.(?:ID|id|post_title|post_content|featured_image_url|excerpt|meta\.|url)\b/', $body)
+                || (bool) preg_match('/\bselect_(?:post|posts|testimonial|testimonials|case_studies)\b/i', $field);
+
+            if ($is_post_loop) {
+                $hints[$field] = ['type' => 'post-select'];
+                continue;
+            }
+
+            $sub_keys = [];
+            $nested_reps = [];
+            if (preg_match_all('/@' . $iter_q . '\.item\.([a-zA-Z0-9_-]+)\b/', $body, $sm)) {
+                $sub_keys = array_values(array_unique($sm[1]));
+            }
+            // Detect 2nd-level nested repeaters inside this loop body (e.g. `@i.item.child_tabs` -> `[loop.@card template.child_tabs]`)
+            $inner_vars = [];
+            if (preg_match_all('/\[aw2\.get\s+@' . $iter_q . '\.item\.([a-zA-Z0-9_-]+)\b[^\]]*\b(?:o\.)?set=[\'"]?([^\'"\s\/\]]+)[\'"]?/i', $body, $ivm, PREG_SET_ORDER)) {
+                foreach ($ivm as $iv) {
+                    $inner_vars[$iv[2]] = $iv[1];
+                }
+            }
+            if (preg_match_all('/\[loop\.@([a-zA-Z0-9_-]+)\s+([^\s\]]+)\](.*?)\[\/loop\.@\1\]/is', $body, $nlm, PREG_SET_ORDER)) {
+                foreach ($nlm as $nl) {
+                    $n_iter = preg_quote($nl[1], '/');
+                    $n_src = trim($nl[2], "'\"{}");
+                    $n_body = $nl[3];
+                    $n_field = $inner_vars[$n_src] ?? null;
+                    if (!$n_field && preg_match('/^template\.([a-zA-Z0-9_-]+)$/', $n_src, $nsm) && in_array($nsm[1], $sub_keys, true)) {
+                        $n_field = $nsm[1];
+                    }
+                    if ($n_field && preg_match_all('/@' . $n_iter . '\.item\.([a-zA-Z0-9_-]+)\b/', $n_body, $nskm)) {
+                        $nested_reps[$n_field] = array_values(array_unique(array_merge($nested_reps[$n_field] ?? [], $nskm[1])));
+                    }
+                }
+            }
+            if (!empty($sub_keys)) {
+                $prev = $hints[$field] ?? ['type' => 'row_repeater', 'sub_keys' => [], 'nested_repeaters' => []];
+                $hints[$field] = [
+                    'type'             => 'row_repeater',
+                    'sub_keys'         => array_values(array_unique(array_merge($prev['sub_keys'] ?? [], $sub_keys))),
+                    'nested_repeaters' => array_merge($prev['nested_repeaters'] ?? [], $nested_reps),
+                ];
+            }
+        }
+
+        return $hints;
     }
 
     /**

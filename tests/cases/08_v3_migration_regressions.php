@@ -348,3 +348,301 @@ $osetCodes = array_column(Migration_Blocks::audit_dgb_sfc_detailed($osetAuditSfc
 awx_assert(in_array('local_array_key_mismatch', $osetCodes, true), 'Auditor must detect local_array_key_mismatch when populated via o.set');
 awx_assert(in_array('double_deref_local_array', $osetCodes, true), 'Auditor must detect double_deref_local_array when populated via o.set');
 
+// 9. N1/N2 regressions: never downgrade existing richer controls or looped legacy template fields
+//    to text/textarea/single post-select, use numeric default for number controls, and detect
+//    control_type_mismatch in the auditor.
+$existingControls = [
+    'content.fields' => [
+        'type' => 'row_repeater',
+        'name' => 'fields',
+        'label' => 'Fields',
+        'attr_name' => 'content.fields',
+        'repeater_fields' => [
+            ['type' => 'text', 'name' => 'number', 'label' => 'Number', 'default' => ''],
+            ['type' => 'text', 'name' => 'title', 'label' => 'Title', 'default' => ''],
+            ['type' => 'textarea', 'name' => 'contents', 'label' => 'Contents', 'default' => ''],
+        ],
+    ],
+    'content.select_post' => [
+        'type' => 'post-select',
+        'name' => 'select_post',
+        'label' => 'Select Post',
+        'attr_name' => 'content.select_post',
+        'post_type' => 'faq',
+        'multiple' => true,
+        'default' => [],
+    ],
+    'content.per_view_portfolios' => [
+        'type' => 'number',
+        'name' => 'per_view_portfolios',
+        'label' => 'Per View Portfolios',
+        'attr_name' => 'content.per_view_portfolios',
+        'default' => 9,
+    ],
+];
+$preservedSfc = Migration_Blocks::generate_dgb_sfc(
+    'n1-preserve',
+    'N1 Preserve',
+    [
+        'fields' => 'content.fields',
+        'select_post' => 'content.select_post',
+        'per_view_portfolios' => 'content.per_view_portfolios',
+    ],
+    [],
+    [],
+    '',
+    ['existing_controls' => $existingControls],
+    []
+);
+preg_match_all('/\[fields\s+new\](.*?)\[\/fields\]/is', $preservedSfc, $pfm);
+$preservedDefs = [];
+foreach ($pfm[1] as $raw) {
+    $d = json_decode(trim($raw), true);
+    $preservedDefs[$d['name']] = $d;
+}
+awx_assert_same('row_repeater', $preservedDefs['fields']['type'] ?? '', 'Must preserve existing row_repeater control when ACF metadata is absent');
+awx_assert_same(3, count($preservedDefs['fields']['repeater_fields'] ?? []), 'Must preserve existing repeater_fields verbatim');
+awx_assert_same('post-select', $preservedDefs['select_post']['type'] ?? '', 'Must preserve existing post-select control');
+awx_assert_same(true, $preservedDefs['select_post']['multiple'] ?? false, 'Must preserve multiple:true on existing post-select');
+awx_assert_same('faq', $preservedDefs['select_post']['post_type'] ?? '', 'Must preserve custom post_type on existing post-select');
+awx_assert_same('number', $preservedDefs['per_view_portfolios']['type'] ?? '', 'Must preserve existing number control');
+awx_assert_same(9, $preservedDefs['per_view_portfolios']['default'] ?? null, 'Must preserve numeric default on existing number control');
+
+// Fresh number control (without existing default) must default to 0, never empty string ""
+$freshNumSfc = Migration_Blocks::generate_dgb_sfc(
+    'portfolio-card-test',
+    'Portfolio Card',
+    ['per_view_portfolios' => 'content.per_view_portfolios'],
+    [],
+    [],
+    '',
+    [],
+    ['per_view_portfolios' => ['name' => 'per_view_portfolios', 'label' => 'Per View', 'type' => 'number']]
+);
+awx_assert_contains('"default": 0', $freshNumSfc, 'Fresh number control must default to numeric 0, not empty string');
+
+// Even with NO ACF metadata and NO existing controls, infer repeaters (including nested child_tabs)
+// and multi post-select from the legacy template's loops
+$n1LegacyTpl = <<<'TPL'
+[php.get_field p1="content_for_industry_timeline" set="template.content_for_industry_timeline" /]
+[loop.@i template.content_for_industry_timeline]
+  [aw2.get @i.item.number /]
+  [aw2.get @i.item.title_timeline /]
+  [aw2.get @i.item.contents_timeline /]
+[/loop.@i]
+[php.get_field p1="parent_tabs" set="template.parent_tabs" /]
+[loop.@ptabs template.parent_tabs]
+  [aw2.get @ptabs.item.tab_title /]
+  [aw2.get @ptabs.item.child_tabs set="template.ctabs" /]
+  [loop.@ctabs template.ctabs]
+    [aw2.get @ctabs.item.tab_name /]
+    [aw2.get @ctabs.item.tab_content /]
+  [/loop.@ctabs]
+[/loop.@ptabs]
+[php.get_field p1="select_testimonial" set="template.select_testimonial" /]
+[loop.@article template.select_testimonial]
+  [aw2.get @article.item.post_title /]
+[/loop.@article]
+TPL;
+$inferredSfc = Migration_Blocks::generate_dgb_sfc(
+    'n1-inferred',
+    'N1 Inferred',
+    [
+        'content_for_industry_timeline' => 'content.content_for_industry_timeline',
+        'parent_tabs' => 'content.parent_tabs',
+        'select_testimonial' => 'content.select_testimonial',
+    ],
+    [],
+    [],
+    $n1LegacyTpl,
+    [],
+    []
+);
+preg_match_all('/\[fields\s+new\](.*?)\[\/fields\]/is', $inferredSfc, $ifm);
+$inferredDefs = [];
+foreach ($ifm[1] as $raw) {
+    $d = json_decode(trim($raw), true);
+    $inferredDefs[$d['name']] = $d;
+}
+awx_assert_same('row_repeater', $inferredDefs['content_for_industry_timeline']['type'] ?? '', 'content_for_industry_timeline must infer row_repeater, never textarea');
+awx_assert_same('row_repeater', $inferredDefs['parent_tabs']['type'] ?? '', 'parent_tabs must infer row_repeater, never text');
+$parentSubByName = [];
+foreach (($inferredDefs['parent_tabs']['repeater_fields'] ?? []) as $rf) {
+    $parentSubByName[$rf['name']] = $rf;
+}
+awx_assert_same('row_repeater', $parentSubByName['child_tabs']['type'] ?? '', 'Nested child_tabs must infer row_repeater');
+awx_assert_same('post-select', $inferredDefs['select_testimonial']['type'] ?? '', 'select_testimonial must infer post-select');
+awx_assert_same(true, $inferredDefs['select_testimonial']['multiple'] ?? false, 'Looped select_testimonial must infer multiple:true');
+
+// Auditor must catch control_type_mismatch on text/textarea/single-post-select loops and string number defaults
+$mismatchSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+{"type":"text","name":"fields","attr_name":"content.fields","default":""}
+      [/fields]
+      [fields new]
+{"type":"textarea","name":"content_for_industry_timeline","attr_name":"content.content_for_industry_timeline","default":""}
+      [/fields]
+      [fields new]
+{"type":"post-select","name":"select_post","attr_name":"content.select_post","post_type":"post","multiple":false,"default":""}
+      [/fields]
+      [fields new]
+{"type":"number","name":"per_view_portfolios","attr_name":"content.per_view_portfolios","default":""}
+      [/fields]
+    [/sections]
+  [/arr.create]
+  [template.return template.controls /]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [template.get content.fields o.set="template.fields" /]
+  [loop.@i template.fields]
+    <span>[aw2.get @i.item.title /]</span>
+  [/loop.@i]
+  [template.get content.content_for_industry_timeline o.set="template.timeline" /]
+  [loop.@t template.timeline]
+    <span>[aw2.get @t.item.title_timeline /]</span>
+  [/loop.@t]
+  [template.get content.select_post o.set="template.select_post" /]
+  [loop.@c template.select_post]
+    <span>[aw2.get @c.item.title /]</span>
+  [/loop.@c]
+</div>
+[/templates.add]
+SFC;
+$mmIssues = array_values(array_filter(
+    Migration_Blocks::audit_dgb_sfc_detailed($mismatchSfc, 'mismatch-block'),
+    static fn($iss) => ($iss['code'] ?? '') === 'control_type_mismatch'
+));
+awx_assert_same(4, count($mmIssues), 'Auditor must report all 4 control_type_mismatch errors (text loop, textarea loop, single post-select loop, string number default)');
+
+// Valid controls (row_repeater, multi post-select, numeric number default) must produce 0 control_type_mismatch errors
+$validControlsSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+{"type":"row_repeater","name":"fields","attr_name":"content.fields","repeater_fields":[{"type":"text","name":"title"}]}
+      [/fields]
+      [fields new]
+{"type":"post-select","name":"select_post","attr_name":"content.select_post","post_type":"faq","multiple":true,"default":[]}
+      [/fields]
+      [fields new]
+{"type":"number","name":"per_view_portfolios","attr_name":"content.per_view_portfolios","default":9}
+      [/fields]
+    [/sections]
+  [/arr.create]
+  [template.return template.controls /]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [template.get content.fields o.set="template.fields" /]
+  [loop.@i template.fields]
+    <span>[aw2.get @i.item.title /]</span>
+  [/loop.@i]
+  [template.get content.select_post o.set="template.select_post" /]
+  [loop.@c template.select_post]
+    <span>[aw2.get @c.item.title /]</span>
+  [/loop.@c]
+</div>
+[/templates.add]
+SFC;
+$validMm = array_filter(
+    Migration_Blocks::audit_dgb_sfc_detailed($validControlsSfc, 'valid-block'),
+    static fn($iss) => ($iss['code'] ?? '') === 'control_type_mismatch'
+);
+awx_assert_same([], array_values($validMm), 'Valid row_repeater, multi post-select, and numeric number controls must not trigger control_type_mismatch');
+
+// 10. Issue #12 (`drupal-timeline-block`): repeater textarea rich-body subfields rendered in `<div>`
+//     must receive `the_content="true"` during migration and Step 8 auto-fix, without touching `<p>`/`<span>`.
+$timelineSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+{"type":"row_repeater","name":"timeline_sections","attr_name":"content.timeline_sections","repeater_fields":[{"type":"text","name":"title"},{"type":"textarea","name":"content"}]}
+      [/fields]
+    [/sections]
+  [/arr.create]
+  [template.return template.controls /]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [template.get content.timeline_sections o.set="module.timeline_sections" /]
+  [loop.@block module.timeline_sections]
+    [arr.create set="template.content.items.new"]
+      [title][aw2.get @block.item.title /][/title]
+      [content][aw2.get @block.item.content /][/content]
+    [/arr.create]
+  [/loop.@block]
+  [loop.@item template.content.items]
+    <div class="content mar-b-5 font-size-big ">
+      [aw2.get @item.item.content /]
+    </div>
+    <p class="plain">[aw2.get @item.item.title /]</p>
+  [/loop.@item]
+</div>
+[/templates.add]
+SFC;
+$tlIssues = Migration_Blocks::audit_dgb_sfc_detailed($timelineSfc, 'drupal-timeline-block');
+awx_assert_same(['wysiwyg_missing_the_content'], array_column($tlIssues, 'code'), 'Auditor must flag wysiwyg_missing_the_content on drupal-timeline-block');
+$tlFix = Migration_Blocks::fix_dgb_sfc($timelineSfc, 'drupal-timeline-block');
+awx_assert_contains('[aw2.get @item.item.content the_content="true" /]', $tlFix['fixed_sfc'], 'Auto-fix must add the_content="true" inside <div>');
+awx_assert_contains('[content][aw2.get @block.item.content /][/content]', $tlFix['fixed_sfc'], 'Must NOT modify arr.create staging assignment');
+awx_assert_contains('<p class="plain">[aw2.get @item.item.title /]</p>', $tlFix['fixed_sfc'], 'Must NOT touch <p> title tag');
+awx_assert_same([], $tlFix['remaining_issues'], 'Fixed timeline SFC must have 0 remaining issues');
+awx_assert(Migration_Blocks::fix_dgb_sfc($tlFix['fixed_sfc'], 'drupal-timeline-block')['changed'] === false, 'Timeline fix must be idempotent');
+
+// 11. Issues #13 & #30: auto-strip uncommented `[path.dump/]` (leaving commented dumps untouched),
+//     deduplicate identical `[arr.create]` keys, and mark `post_select_legacy_prop` non-auto-fixable
+//     when looping a `row_repeater` (like `team-page-position-block`).
+$dumpAndDupSfc = <<<'SFC'
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [arr.create set="template.data"]
+    [content][template.get content.content the_content="true" /][/content]
+    [content][template.get content.content the_content="true" /][/content]
+    [title][template.get content.title /][/title]
+  [/arr.create]
+  //**[module.category.post_name.dump/]**//
+  [template.slide.posts.dump/]
+  <div>ok</div>
+</div>
+[/templates.add]
+SFC;
+$ddIssues = Migration_Blocks::audit_dgb_sfc_detailed($dumpAndDupSfc, 'dump-dup');
+$ddByCode = array_column($ddIssues, 'auto_fixable', 'code');
+awx_assert_same(true, $ddByCode['debug_dump_call'] ?? null, 'debug_dump_call must be auto_fixable');
+awx_assert_same(true, $ddByCode['duplicate_arr_create_key'] ?? null, 'Identical duplicate_arr_create_key must be auto_fixable');
+$ddFix = Migration_Blocks::fix_dgb_sfc($dumpAndDupSfc, 'dump-dup');
+awx_assert_not_contains('[template.slide.posts.dump/]', $ddFix['fixed_sfc'], 'Uncommented .dump/ must be stripped');
+awx_assert_contains('//**[module.category.post_name.dump/]**//', $ddFix['fixed_sfc'], 'Commented .dump/ must be preserved');
+awx_assert_same(1, substr_count($ddFix['fixed_sfc'], '[content][template.get content.content the_content="true" /][/content]'), 'Duplicate identical [content] entry must be collapsed to 1');
+awx_assert_same([], $ddFix['remaining_issues'], 'Fixed dump/dup SFC must have 0 remaining issues');
+
+$repLegacyPropSfc = <<<'SFC'
+[templates.add controls]
+  [arr.create o.set='template.controls']
+    [sections new]
+      [fields new]
+{"type":"row_repeater","name":"card","attr_name":"content.card","repeater_fields":[{"type":"text","name":"title"}]}
+      [/fields]
+    [/sections]
+  [/arr.create]
+  [template.return template.controls /]
+[/templates.add]
+[templates.add render]
+<div [template.get wp.wrapper_attributes /]>
+  [template.get content.card o.set="template.card" /]
+  [loop.@categories template.card]
+    [aw2.get @categories.item.post_title o.set="template.data.blogs.{@categories.counter}.image_alt" /]
+  [/loop.@categories]
+</div>
+[/templates.add]
+SFC;
+$rlIssues = Migration_Blocks::audit_dgb_sfc_detailed($repLegacyPropSfc, 'team-page-position-block');
+awx_assert_same(['post_select_legacy_prop'], array_column($rlIssues, 'code'), 'Must still flag post_title on row_repeater');
+awx_assert_same(false, $rlIssues[0]['auto_fixable'], 'row_repeater legacy post_title must not falsely claim auto_fixable');
+
